@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { artwork, reconcile, steamId } from './steam.ts';
+import { artwork, pendingCleanupIssues, reconcile, steamId } from './steam.ts';
 import type { Bridge, CatalogApp, Plan } from './steam.ts';
 
 const app = (id: string, name: string): CatalogApp =>
@@ -251,4 +251,14 @@ test('Hidden affects only verified existing bindings and restores only plugin-hi
   assert.deepEqual(await sync(true), []);
   assert.deepEqual(await sync(false), []);
   assert.deepEqual(mutations, [true, false]);
+});
+
+test('one missing private binding leaves cleanup pending and allows the next binding to proceed', async () => {
+  const processed: number[] = [];
+  const issues = await pendingCleanupIssues([1, 2], async id => {
+    if (id === 1) throw new Error('Steam shortcut readback timed out');
+    processed.push(id);
+  });
+  assert.deepEqual(processed, [2]);
+  assert.equal(issues.length, 1);
 });

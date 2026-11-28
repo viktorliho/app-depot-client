@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { callable, definePlugin, toaster } from '@decky/api';
 import { ButtonItem, ConfirmModal, PanelSection, PanelSectionRow, showModal, Spinner, TextField, ToggleField } from '@decky/ui';
-import { artwork, details, reconcile, steamId } from './steam.ts';
+import { artwork, details, pendingCleanupIssues, reconcile, steamId } from './steam.ts';
 import type { Bridge, CatalogApp, Observation, ShortcutVisibility } from './steam.ts';
 import { accountTarget } from './account.ts';
 import { describeInstalled, removalPrompt } from './installed.ts';
@@ -90,22 +90,27 @@ const localApps = rpcMethod<[], LocalApp[]>('installed');
 const uninstall = rpcMethod<[string, string, string], { removed: boolean; cleanupComplete: boolean }>('uninstall');
 const gridStates = rpcMethod<[string], { profile: string; app: string; modes: boolean[]; pending: boolean; privacyPending: boolean }[]>('grid_states');
 const privacyCleanup = rpcMethod<[string, string, string, Observation], boolean>('privacy_cleanup');
-async function cleanPrivateBindings(id: string) {
-  for (const item of await gridStates(id)) {
-    if (!item.privacyPending) continue;
-    const appid = await rpc.binding(id, item.profile, item.app);
-    if (appid === null || account() !== id) throw new Error('Private shortcut cleanup pending ownership verification');
-    const observed = await details(steam(), appid);
+type GridState = Awaited<ReturnType<typeof gridStates>>[number];
+async function cleanPrivateBinding(id: string, item: GridState) {
+  const appid = await rpc.binding(id, item.profile, item.app);
+  if (appid === null || account() !== id) throw new Error('Private shortcut cleanup pending ownership verification');
+  const observed = await details(steam(), appid);
+  if (account() !== id) throw new Error('Steam account changed');
+  if (await privacyCleanup(id,item.profile,item.app,observed)) {
+    const apps = steam();
+    if (!apps.SetShortcutName || account() !== id) throw new Error('Private shortcut cleanup pending');
+    if (await apps.SetShortcutName(appid,'App Depot') === false) throw new Error('Steam rejected private shortcut cleanup');
+    await wait();
     if (account() !== id) throw new Error('Steam account changed');
-    if (await privacyCleanup(id,item.profile,item.app,observed)) {
-      const apps = steam();
-      if (!apps.SetShortcutName || account() !== id) throw new Error('Private shortcut cleanup pending');
-      if (await apps.SetShortcutName(appid,'App Depot') === false) throw new Error('Steam rejected private shortcut cleanup');
-      await wait();
-      if (account() !== id) throw new Error('Steam account changed');
-      await privacyCleanup(id,item.profile,item.app,await details(apps,appid));
-    }
+    await privacyCleanup(id,item.profile,item.app,await details(apps,appid));
   }
+}
+
+async function cleanPrivateBindings(id: string, states: GridState[]) {
+  return await pendingCleanupIssues(states.filter(item => item.privacyPending), async item => {
+    if (account() !== id) throw new Error('Steam account changed');
+    await cleanPrivateBinding(id, item);
+  });
 }
 const finishGrids = rpcMethod<[string, string, string], void>('finish_grids');
 const gridRoles = ['steam.grid.vertical', 'steam.grid.horizontal'] as const;
@@ -136,7 +141,6 @@ const refresh = (profile: string): Promise<void> => {
   work = (async () => {
     const rows = await catalog(profile, true);
     const id = account();
-    await cleanPrivateBindings(id);
     if (account() !== id) throw new Error('Steam account changed during catalog refresh');
     const artIssues: string[] = [];
     const problems = await reconcile(rpc, steam(), account, profile, rows, wait, (app, issues) => {
@@ -146,6 +150,7 @@ const refresh = (profile: string): Promise<void> => {
         artworkRetry.add(key);
       } else artworkRetry.delete(key);
     }, { store: window.localStorage, collection: environment.collectionStore });
+    problems.push(...await cleanPrivateBindings(id, await gridStates(id)));
     reportBackground('artwork', artIssues.length ? `${artIssues.length} artwork issue(s) · ${artIssues[0]}` : '');
     reportBackground('sync', problems.length ? `${problems.length} Steam reconciliation issue(s) · ${problems[0]}` : '');
     lastOperations = problems.length ? 'Synchronization finished with issues. See Diagnostics.' : `${rows.filter(row => !row.stale && row.publicShortcut).length} Steam shortcuts reconciled`;
@@ -158,7 +163,6 @@ async function observeInstallations() {
   if (work) return;
   work = (async () => {
     const id = account();
-    await cleanPrivateBindings(id);
     const states = await gridStates(id);
     const issues: string[] = [];
     for (const profile of (await statusRpc()).profiles) {
@@ -193,6 +197,7 @@ async function observeInstallations() {
         }
       }
     }
+    issues.push(...await cleanPrivateBindings(id, states));
     reportBackground('artwork', issues.length ? `${issues.length} artwork update issue(s) · ${issues[0]}` : '');
   })().catch(error => {
     reportBackground('artwork', diagnostic(error));
@@ -490,6 +495,7 @@ function AppDepot() {
 
 export default definePlugin(() => {
   let stopped = false;
+  let initialized = false;
   const start = async () => {
     try {
       account();
@@ -498,6 +504,7 @@ export default definePlugin(() => {
         if (stopped) return;
         await refresh(profile.id);
       }
+      initialized = true;
     } catch (error) {
       reportBackground('sync', diagnostic(error));
     }
@@ -516,7 +523,8 @@ export default definePlugin(() => {
   }, 4000);
   const initial = setTimeout(() => { void start(); }, 1800);
   const timer = setInterval(() => {
-    void observeInstallations();
+    if (initialized) void observeInstallations();
+    else if (!work) void start();
   }, 30_000);
   return {
     name: 'App Depot', titleView: <div>App Depot</div>,

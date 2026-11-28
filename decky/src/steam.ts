@@ -222,3 +222,15 @@ export async function artwork(
   }
   return issues;
 }
+
+export async function pendingCleanupIssues<T>(items: T[], cleanup: (item: T) => Promise<void>) {
+  const issues: string[] = [];
+  for (const item of items) {
+    try {
+      await cleanup(item);
+    } catch {
+      issues.push('Private shortcut cleanup pending Steam ownership verification');
+    }
+  }
+  return issues;
+}
