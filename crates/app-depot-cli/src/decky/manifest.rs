@@ -80,17 +80,22 @@ pub(super) fn first_play(
                 continue;
             }
         };
-        let Some(snapshot) = build.snapshot else {
-            continue;
-        };
-        let doc = snapshot.release;
-        let manifest = installation::manifest(&doc)?;
-        let playable = manifest.as_ref().map_or_else(
-            || choices.iter().any(|c| c.release_id == build.release.id),
-            |m| m.launch.is_some(),
-        );
-        if playable {
-            releases.push((build.release, doc.revision_id, manifest, direction));
+        if let Some(generation) = build.pending {
+            releases.push((build.release, None, Some(generation), direction));
+        } else if let Some(snapshot) = build.snapshot {
+            let manifest = installation::manifest(&snapshot.release)?;
+            let playable = manifest.as_ref().map_or_else(
+                || choices.iter().any(|c| c.release_id == build.release.id),
+                |m| m.launch.is_some(),
+            );
+            if playable {
+                releases.push((
+                    build.release,
+                    manifest.map(|m| (snapshot.release.revision_id, m)),
+                    None,
+                    direction,
+                ));
+            }
         }
     }
     if releases.is_empty() {
@@ -125,29 +130,23 @@ pub(super) fn first_play(
     } else {
         0
     };
-    let (release, revision, manifest, direction) = releases.swap_remove(index);
-    let Some(manifest) = manifest else {
+    let (release, manifest, pending, direction) = releases.swap_remove(index);
+    if manifest.is_none() && pending.is_none() {
         choices.retain(|c| c.release_id == release.id);
         return Ok(None);
-    };
-    let pending = lib
-        .release_installation(profile, &release.id)?
-        .and_then(|s| {
-            s.generations
-                .into_iter()
-                .rev()
-                .find(|g| matches!(g.state.as_str(), "Preparing" | "PrerequisitesPending"))
-        });
-    let mut selections = installation::Selections::new();
-    for group in manifest.options.into_iter().filter(|_| pending.is_none()) {
-        let ids = session.options(&group)?;
-        selections.insert(group.id, ids);
     }
     session.phase("Resolving installation plan");
     let api = profile_client(lib, profile)?;
     let saved = if let Some(g) = &pending {
         lib.prerequisite_requirements(profile, &g.plan_id)?
     } else {
+        let (revision, manifest) =
+            manifest.ok_or_else(|| invalid("Missing installation manifest"))?;
+        let mut selections = installation::Selections::new();
+        for group in manifest.options {
+            let ids = session.options(&group)?;
+            selections.insert(group.id, ids);
+        }
         lib.resolve_plan(
             profile,
             &api,

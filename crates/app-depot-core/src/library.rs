@@ -831,6 +831,15 @@ impl Library {
         for item in &fetched.associations {
             tx.execute("INSERT INTO associations(profile_id,id,release_id,artifact_id,metadata_json,last_seen) VALUES (?1,?2,?3,?4,?5,?6) ON CONFLICT(profile_id,id) DO UPDATE SET release_id=excluded.release_id,artifact_id=excluded.artifact_id,metadata_json=excluded.metadata_json,last_seen=excluded.last_seen", params![id.0,item.id,item.release_id,item.artifact_id,serde_json::to_string(item)?,time])?;
         }
+        for (association, revision, data) in &fetched.launch_revisions {
+            tx.execute(
+                "INSERT OR REPLACE INTO library_meta(key,value) VALUES(?1,?2)",
+                params![
+                    format!("launch-revision/{}/{association}/{revision}", id.0),
+                    serde_json::to_string(data)?
+                ],
+            )?;
+        }
         for (snapshot, etag) in &fetched.snapshots {
             tx.execute("INSERT INTO snapshots(profile_id,release_id,snapshot_json,app_revision,release_revision,etag,last_seen) VALUES (?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(profile_id,release_id) DO UPDATE SET snapshot_json=excluded.snapshot_json,app_revision=excluded.app_revision,release_revision=excluded.release_revision,etag=excluded.etag,last_seen=excluded.last_seen", params![id.0,snapshot.release_id,serde_json::to_string(snapshot)?,snapshot.app.revision_id,snapshot.release.revision_id,etag,time])?;
         }
@@ -862,6 +871,7 @@ struct FetchedCatalog {
     associations: Vec<Association>,
     artifacts: Vec<Artifact>,
     snapshots: Vec<(DeclarationSnapshot, Option<String>)>,
+    launch_revisions: Vec<(String, String, serde_json::Value)>,
 }
 
 fn fetch_catalog(client: &ApiClient) -> Result<FetchedCatalog, LibraryError> {
@@ -875,6 +885,7 @@ fn fetch_catalog(client: &ApiClient) -> Result<FetchedCatalog, LibraryError> {
     let mut artifacts = Vec::new();
     let mut snapshots = Vec::new();
     let mut seen_artifacts = HashSet::new();
+    let mut launch_revisions = Vec::new();
     for app in &apps {
         for release in client.release_history(&app.id, None, page_size)? {
             let associated = client.associated_artifacts(&release.id, page_size)?;
@@ -899,6 +910,18 @@ fn fetch_catalog(client: &ApiClient) -> Result<FetchedCatalog, LibraryError> {
                 }
                 associations.push(item.association);
             }
+            if let Some((association, revision)) = crate::selection::historical_launch(&snapshot) {
+                match client.association_declaration_revision(association, revision) {
+                    Ok(data) => {
+                        launch_revisions.push((association.to_owned(), revision.to_owned(), data))
+                    }
+                    Err(
+                        crate::api::ApiError::Http { status: 404, .. }
+                        | crate::api::ApiError::Authorization(_),
+                    ) => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
             snapshots.push((snapshot, etag));
             releases.push(release);
         }
@@ -910,6 +933,7 @@ fn fetch_catalog(client: &ApiClient) -> Result<FetchedCatalog, LibraryError> {
         associations,
         artifacts,
         snapshots,
+        launch_revisions,
     })
 }
 

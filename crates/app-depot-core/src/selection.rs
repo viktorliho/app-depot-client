@@ -78,11 +78,30 @@ pub struct Direction {
     pub rank: u8,
 }
 
-pub fn recommend_direction(
+/// A Standard manifest can pin an association revision older than the current snapshot.
+pub(crate) fn historical_launch(snapshot: &DeclarationSnapshot) -> Option<(&str, &str)> {
+    let launch = snapshot
+        .release
+        .app_depot()?
+        .pointer("/installation/launch")?;
+    let association = launch["associationId"].as_str()?;
+    let revision = launch["revisionId"].as_str()?;
+    if uuid::Uuid::parse_str(revision).is_err() || uuid::Uuid::parse_str(association).is_err() {
+        return None;
+    }
+    snapshot
+        .associations
+        .iter()
+        .any(|a| a.association_id == association && a.declaration.revision_id != revision)
+        .then_some((association, revision))
+}
+
+fn recommend_direction(
     release: &Release,
     snapshot: &DeclarationSnapshot,
     host: Host,
     windows_runtime: bool,
+    preferred: Option<&str>,
 ) -> Result<Direction, &'static str> {
     if release.state != "Published" || snapshot.release_id != release.id {
         return Err("Release is unavailable");
@@ -180,11 +199,12 @@ pub fn recommend_direction(
             }
             Some(Direction { platform: p, rank })
         })
-        .min_by_key(|d| d.rank)
+        .min_by_key(|d| (preferred.is_some_and(|p| p != d.platform), d.rank))
         .ok_or("No declared build with supported installation and execution capabilities")
 }
 
 pub struct Build {
+    pub pending: Option<crate::release_install::Generation>,
     pub release: Release,
     pub snapshot: Option<DeclarationSnapshot>,
     pub direction: Result<Direction, &'static str>,
@@ -239,7 +259,7 @@ impl crate::library::Library {
         // libraries created before platform preferences were recorded.
         let active: Option<(String,String)> = self.conn.query_row(
             "SELECT i.release_id,json_extract(p.plan_json,'$.platform') FROM release_installations i
-             JOIN installation_generations g ON g.id=i.active_generation
+             JOIN installation_generations g ON g.installation_id=i.id AND (g.id=i.active_generation OR g.state IN ('Preparing','PrerequisitesPending'))
              JOIN installation_plans p ON p.id=g.plan_id WHERE i.profile_id=?1 AND i.app_id=?2 ORDER BY g.rowid DESC LIMIT 1",
             rusqlite::params![profile.0,app],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
         let preference = active.as_ref().map(|(_, p)| p).or(preference.as_ref());
@@ -247,24 +267,87 @@ impl crate::library::Library {
             .query_map(rusqlite::params![profile.0,app],|r|r.get::<_,String>(0))?.collect::<Result<std::collections::HashSet<_>,_>>()?;
         let mut builds = Vec::new();
         for row in self.cached_releases(profile, app)? {
+            let state = self.release_installation(profile, &row.value.id)?;
             let installed = legacy.contains(&row.value.id)
-                || self
-                    .release_installation(profile, &row.value.id)?
-                    .is_some_and(|state| state.generations.iter().any(|g| g.state != "Retired"));
+                || state
+                    .as_ref()
+                    .is_some_and(|s| s.generations.iter().any(|g| g.state != "Retired"));
+            let pending = state.and_then(|s| {
+                s.generations
+                    .into_iter()
+                    .rev()
+                    .find(|g| matches!(g.state.as_str(), "Preparing" | "PrerequisitesPending"))
+            });
             let snapshot = self
                 .cached_snapshot(profile, &row.value.id)?
                 .map(|s| s.value);
-            let direction = if row.stale && !installed {
+            let pinned = active
+                .as_ref()
+                .filter(|(release, _)| *release == row.value.id)
+                .map(|(_, p)| p.as_str());
+            let direction = if let Some(platform) = pinned {
+                PLATFORMS
+                    .into_iter()
+                    .find(|p| *p == platform)
+                    .and_then(|platform| {
+                        let host = Host::detect();
+                        host.native_rank(platform)
+                            .or_else(|| {
+                                (host.native == Some("linux/x86_64")
+                                    && platform == "windows/x86_64"
+                                    && windows_runtime)
+                                    .then_some(2)
+                            })
+                            .map(|rank| Direction { platform, rank })
+                    })
+                    .ok_or("Installed plan requires an unavailable execution platform or runtime")
+            } else if row.stale && !installed {
                 Err("Release is missing from the current catalog")
             } else {
-                snapshot
+                let mut historical = None;
+                if let Some(s) = &snapshot
+                    && let Some((association, revision)) = historical_launch(s)
+                {
+                    let data: Option<String> = self
+                        .conn
+                        .query_row(
+                            "SELECT value FROM library_meta WHERE key=?1",
+                            [format!(
+                                "launch-revision/{}/{association}/{revision}",
+                                profile.0
+                            )],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    if let Some(data) = data {
+                        let mut projected = s.clone();
+                        if let Some(entry) = projected
+                            .associations
+                            .iter_mut()
+                            .find(|a| a.association_id == association)
+                        {
+                            revision.clone_into(&mut entry.declaration.revision_id);
+                            entry.declaration.data = serde_json::from_str(&data)?;
+                            historical = Some(projected);
+                        }
+                    }
+                }
+                historical
                     .as_ref()
+                    .or(snapshot.as_ref())
                     .ok_or("Declaration snapshot unavailable")
                     .and_then(|s| {
-                        recommend_direction(&row.value, s, Host::detect(), windows_runtime)
+                        recommend_direction(
+                            &row.value,
+                            s,
+                            Host::detect(),
+                            windows_runtime,
+                            preference.map(String::as_str),
+                        )
                     })
             };
             builds.push(Build {
+                pending,
                 release: row.value,
                 snapshot,
                 direction,
@@ -371,7 +454,8 @@ mod tests {
                         native: Some(host),
                         secondary: (host == "windows/x86_64").then_some("windows/x86")
                     },
-                    runtime
+                    runtime,
+                    None
                 )
                 .ok()
                 .map(|d| d.rank),
@@ -393,7 +477,8 @@ mod tests {
                     native: Some("linux/x86_64"),
                     secondary: None
                 },
-                true
+                true,
+                None
             )
             .is_err()
         );
@@ -406,7 +491,8 @@ mod tests {
                     native: Some("linux/x86_64"),
                     secondary: None
                 },
-                true
+                true,
+                None
             )
             .is_err()
         );
@@ -503,5 +589,33 @@ mod tests {
                 .filter(|b| b.release.build_platform() == Some(alternate))
                 .all(|b| b.direction.is_err())
         );
+    }
+    #[test]
+    fn unscoped_updates_keep_a_compatible_preferred_direction() {
+        let (r, mut s) = fixture(None, "linux/x86_64");
+        let release = &mut s.release.data["appDepot"];
+        release["platforms"] = json!(["linux/x86_64", "windows/x86_64"]);
+        release["installation"]["payload"][0]["platforms"] = release["platforms"].clone();
+        s.associations[0].declaration.data["appDepot"]["entryPoints"][0]["platforms"] =
+            release["platforms"].clone();
+        let host = Host {
+            native: Some("linux/x86_64"),
+            secondary: None,
+        };
+        assert_eq!(
+            recommend_direction(&r, &s, host, true, None)
+                .unwrap()
+                .platform,
+            "linux/x86_64"
+        );
+        assert_eq!(
+            recommend_direction(&r, &s, host, true, Some("windows/x86_64"))
+                .unwrap()
+                .platform,
+            "windows/x86_64"
+        );
+        let revision = s.associations[0].declaration.revision_id.clone();
+        s.associations[0].declaration.revision_id = uuid::Uuid::new_v4().to_string();
+        assert_eq!(historical_launch(&s).unwrap().1, revision);
     }
 }
