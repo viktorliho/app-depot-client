@@ -237,6 +237,12 @@ impl InstalledScope {
                 .ok_or_else(|| invalid("Unsupported source path"))?
                 .replace(std::path::MAIN_SEPARATOR, "/")
                 .to_ascii_lowercase();
+            let reserved:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM (SELECT lower(replace(c.root,char(92),'/')||'/'||c.relative) AS destination FROM cloud_changes c JOIN cloud_streams s ON s.id=c.stream WHERE s.server!=? OR s.user!=?) WHERE destination=? OR instr(destination||'/',?||'/')=1 OR instr(?||'/',destination||'/')=1)",params![owner.server.to_string(),owner.user.to_string(),path,path,path],|r|r.get(0))?;
+            if reserved {
+                return Err(invalid(
+                    "A previous owner must finish recovering these game files",
+                ));
+            }
             // An explicit transfer invalidates overlapping claims, including a previous
             // owner that registered a parent directory instead of individual files.
             tx.execute("DELETE FROM cloud_local_owners WHERE (server!=? OR user!=?) AND (path=? OR instr(path||'/',?||'/')=1 OR instr(?||'/',path||'/')=1)",params![owner.server.to_string(),owner.user.to_string(),path,path,path])?;
@@ -449,7 +455,18 @@ impl InstalledScope {
                     "Local edits must be preserved before applying the cloud head",
                 ));
             }
-            let mut deleted = std::collections::BTreeSet::new();
+            let explicit: Option<String> = db
+                .query_row(
+                    "SELECT keys_json FROM cloud_decision_deletions WHERE stream=? AND revision=?",
+                    params![id, rev],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let mut deleted: std::collections::BTreeSet<InventoryKey> = explicit
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()?
+                .unwrap_or_default();
             let missing = cloud.deleted_from(&base);
             let mut ancestor = detail;
             let mut visited = std::collections::HashSet::new();
@@ -482,21 +499,17 @@ impl InstalledScope {
             }
             tx.commit()?;
         }
-        let mut stmt=lib.conn.prepare("SELECT token,root,relative,preimage,replacement FROM cloud_changes WHERE stream=? ORDER BY ordinal")?;
-        let edits = stmt
-            .query_map([id], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    super::apply::Change {
-                        root: PathBuf::from(r.get::<_, String>(1)?),
-                        relative: r.get(2)?,
-                        before: r.get(3)?,
-                        after: r.get(4)?,
-                    },
-                ))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        drop(stmt);
+        let edits = journal_changes(&lib.conn, id)?;
+        let undoing: bool = lib.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM cloud_rollback WHERE stream=?)",
+            [id],
+            |r| r.get(0),
+        )?;
+        if undoing {
+            return Err(invalid(
+                "Finish the interrupted rollback before applying cloud data",
+            ));
+        }
         for finish in [false, true] {
             for (token, change) in &edits {
                 lib.check_client_epoch(profile, api)?;
@@ -516,10 +529,32 @@ impl InstalledScope {
         }
         let tx = lib.conn.transaction()?;
         tx.execute("UPDATE cloud_streams SET (base,inventory)=(SELECT revision,inventory FROM cloud_apply WHERE stream=?) WHERE id=?",params![id,id])?;
+        tx.execute("DELETE FROM cloud_decision_deletions WHERE stream=?", [id])?;
         tx.execute("DELETE FROM cloud_apply WHERE stream=?", [id])?;
         tx.commit()?;
         Ok(())
     }
+}
+
+fn journal_changes(
+    db: &rusqlite::Connection,
+    id: i64,
+) -> Result<Vec<(String, super::apply::Change)>, LibraryError> {
+    let mut stmt=db.prepare("SELECT token,root,relative,preimage,replacement FROM cloud_changes WHERE stream=? ORDER BY ordinal")?;
+    let edits = stmt
+        .query_map([id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                super::apply::Change {
+                    root: PathBuf::from(r.get::<_, String>(1)?),
+                    relative: r.get(2)?,
+                    before: r.get(3)?,
+                    after: r.get(4)?,
+                },
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(edits)
 }
 
 #[derive(Clone)]
@@ -728,6 +763,7 @@ impl Library {
 pub enum CloudAction {
     #[default]
     Inspect,
+    Rollback,
     Enable {
         group: String,
         scope: String,
@@ -781,6 +817,29 @@ impl Library {
         let local = self.cloud_installation(profile, release)?;
         match action {
             CloudAction::Inspect => {}
+            CloudAction::Rollback => {
+                api.user_data(owner.server, owner.user)?;
+                let _lock = self.manifest_lifecycle_lock()?;
+                local.idle(self)?;
+                let ids=self.conn.prepare("SELECT a.stream FROM cloud_apply a JOIN cloud_streams s ON a.stream=s.id WHERE a.generation=? AND s.server=? AND s.user=? AND s.app=?")?.query_map(params![local.generation,owner.server.to_string(),user,app],|r|r.get::<_,i64>(0))?.collect::<Result<Vec<_>,_>>()?;
+                for id in ids {
+                    self.conn.execute(
+                        "INSERT OR IGNORE INTO cloud_rollback(stream) VALUES(?)",
+                        [id],
+                    )?;
+                    for (token, change) in journal_changes(&self.conn, id)?.into_iter().rev() {
+                        self.check_client_epoch(profile, api)?;
+                        owner.check(self, profile)?;
+                        change.rollback(
+                            token
+                                .parse()
+                                .map_err(|_| invalid("Invalid journal token"))?,
+                        )?;
+                    }
+                    self.conn
+                        .execute("DELETE FROM cloud_apply WHERE stream=?", [id])?;
+                }
+            }
             CloudAction::Enable { group, scope } => {
                 local.set_consent(api, &owner, &group, &scope, true)?
             }
@@ -850,12 +909,18 @@ impl Library {
                     format: &g.binding.format_id,
                 };
                 let store = api.user_data(owner.server, owner.user)?;
-                store.decide(
+                let response = store.decide(
                     &stream,
                     key.parse().map_err(|_| invalid("Invalid decision ID"))?,
                     &head,
                     &source,
                     &decision,
+                )?;
+                let selected = response["revisionId"]
+                    .as_str()
+                    .ok_or_else(|| invalid("Decision returned no revision"))?;
+                let selected_inventory: Vec<crate::api::user_data::Entry> = serde_json::from_value(
+                    store.revision(&stream, selected)?["inventory"].clone(),
                 )?;
                 // A locally staged alternative is durable on the Server after conflict.
                 // Its inventory describes the last known local state for safe apply.
@@ -870,6 +935,19 @@ impl Library {
                         .optional()?;
                     if let Some(request) = prior {
                         let req: crate::api::user_data::Upload = serde_json::from_str(&request)?;
+                        // Explicitly choosing the head retires alternative-only keys. They
+                        // remain recoverable in the reviewed source revision. Bind this
+                        // local decision to the exact returned head, never to a later head.
+                        let removals: Vec<_> = req
+                            .inventory
+                            .iter()
+                            .filter(|e| !selected_inventory.iter().any(|kept| e.name == kept.name))
+                            .map(|e| &e.name)
+                            .collect();
+                        tx.execute(
+                            "INSERT OR REPLACE INTO cloud_decision_deletions VALUES(?,?,?)",
+                            params![id, selected, serde_json::to_string(&removals)?],
+                        )?;
                         tx.execute(
                             "UPDATE cloud_streams SET base=?,inventory=? WHERE id=?",
                             params![source, serde_json::to_string(&req.inventory)?, id],
@@ -882,6 +960,7 @@ impl Library {
             }
         }
         let mut plans = local.declaration(api, &owner)?;
+        plans["interrupted"]=json!(self.conn.query_row("SELECT EXISTS(SELECT 1 FROM cloud_apply a JOIN cloud_streams s ON a.stream=s.id WHERE a.generation=? AND s.server=? AND s.user=? AND s.app=?)",params![local.generation,owner.server.to_string(),user,app],|r|r.get::<_,bool>(0))?);
         let groups = plans["groups"]
             .as_array_mut()
             .ok_or_else(|| invalid("Invalid declaration response"))?;

@@ -1506,6 +1506,61 @@ mod tests {
             out.write_all(&fs::read(payload.join("Save/Save5.usa")).unwrap())
                 .unwrap();
         }
+        if !send {
+            use crate::api::user_data::Stream;
+            let plan = &report["groups"][0];
+            let group = plan["groupId"].as_str().unwrap().to_owned();
+            let scope = plan["scopeDigest"].as_str().unwrap().to_owned();
+            let current = plan["head"]["id"].as_str().unwrap();
+            let stream = Stream {
+                app: &app,
+                group: &group,
+                format: plan["binding"]["formatId"].as_str().unwrap(),
+            };
+            let store = api
+                .user_data(server.parse().unwrap(), user.parse().unwrap())
+                .unwrap();
+            let decision = store
+                .decide(&stream, Uuid::new_v4(), current, current, "restore")
+                .unwrap();
+            let head = decision["revisionId"].as_str().unwrap();
+            let extra = payload.join("Save/Save9.usa");
+            fs::write(&extra, b"local-only slot").unwrap();
+            let result = lib
+                .cloud_panel(
+                    &profile,
+                    &api,
+                    &user,
+                    &app,
+                    CloudAction::Import {
+                        group: group.clone(),
+                        scope: scope.clone(),
+                    },
+                )
+                .unwrap();
+            let source = result["groups"][0]["alternative"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            assert!(extra.exists());
+            lib.cloud_panel(
+                &profile,
+                &api,
+                &user,
+                &app,
+                CloudAction::Decide {
+                    group,
+                    scope,
+                    head: head.into(),
+                    source,
+                    decision: "keepHead".into(),
+                    key: id(),
+                },
+            )
+            .unwrap();
+            assert!(!extra.exists());
+            assert_eq!(fs::read(payload.join("Save/Save5.usa")).unwrap(), slot);
+        }
         NativeSecrets.delete(&secret).unwrap();
     }
 

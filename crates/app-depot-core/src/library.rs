@@ -506,6 +506,7 @@ impl Library {
         if version < 10 {
             conn.execute_batch(crate::user_data::state::MIGRATE_V10)?;
         }
+        conn.execute_batch("CREATE TABLE IF NOT EXISTS cloud_decision_deletions(stream INTEGER PRIMARY KEY REFERENCES cloud_streams(id),revision TEXT NOT NULL,keys_json TEXT NOT NULL);CREATE TABLE IF NOT EXISTS cloud_rollback(stream INTEGER PRIMARY KEY REFERENCES cloud_apply(stream) ON DELETE CASCADE)")?;
         conn.execute_batch("CREATE TABLE IF NOT EXISTS release_history_order(profile_id TEXT NOT NULL, release_id TEXT NOT NULL, position INTEGER NOT NULL, PRIMARY KEY(profile_id,release_id), FOREIGN KEY(profile_id,release_id) REFERENCES releases(profile_id,id) ON DELETE CASCADE)")?;
         #[cfg(windows)]
         conn.execute_batch(crate::windows_install::REMOVAL_SCHEMA)?;

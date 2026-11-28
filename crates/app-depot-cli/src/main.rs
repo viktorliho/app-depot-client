@@ -42,7 +42,7 @@ fn usage() -> &'static str {
      account: account server-id | account whoami SERVER_UUID | account preferences SERVER_UUID USER_UUID | account prefer SERVER_UUID USER_UUID APP_UUID FAVORITE_BOOL HIDDEN_BOOL\n\
      device session: --profile ID account pair | password-login (JSON username and password on stdin) | logout\n\
      cloud: cloud SERVER_UUID USER_UUID overview | declaration APP RELEASE HOST RUNTIME | head|history APP GROUP FORMAT | revision APP GROUP FORMAT REVISION\n\
-     cloud installs: --profile ID cloud SERVER_UUID USER_UUID installed RELEASE | enable|disable|import|pull|retry RELEASE GROUP SCOPE_DIGEST --confirm | decide RELEASE GROUP SCOPE_DIGEST HEAD SOURCE ACTION KEY --confirm\n\
+     cloud installs: --profile ID cloud SERVER_UUID USER_UUID installed RELEASE | rollback RELEASE --confirm | enable|disable|import|pull|retry RELEASE GROUP SCOPE_DIGEST --confirm | decide RELEASE GROUP SCOPE_DIGEST HEAD SOURCE ACTION KEY --confirm\n\
      credentials: profile token-set ID --token-stdin | profile token-remove ID\n\
      sync/offline: --profile ID sync | cached-apps | cached-releases APP_ID | cached-builds APP_ID | cached-declarations RELEASE_ID\n\
      download: --profile ID download start RELEASE_ID ASSOCIATION_ID [--pause-after-bytes N] | enqueue RELEASE_ID ASSOCIATION_ID | jobs | files | trees | tree-files JOB_ID | move-top JOB_ID | pause JOB_ID | resume JOB_ID | retry JOB_ID | cancel JOB_ID\n\
@@ -1561,7 +1561,14 @@ fn run() -> Result<(), CliError> {
         if let [action, release, arguments @ ..] = rest
             && matches!(
                 action.as_str(),
-                "installed" | "enable" | "disable" | "import" | "pull" | "decide" | "retry"
+                "installed"
+                    | "enable"
+                    | "disable"
+                    | "import"
+                    | "pull"
+                    | "decide"
+                    | "retry"
+                    | "rollback"
             )
         {
             let id = options
@@ -1577,14 +1584,41 @@ fn run() -> Result<(), CliError> {
             }
             let local = lib.cloud_installation(id, release)?;
             use app_depot_core::user_data::installed::CloudAction;
-            let operation=match (action.as_str(), arguments) {
-                ("installed",[])=>CloudAction::Inspect,
-                ("enable",[group,scope]) if options.confirm=>CloudAction::Enable{group:group.clone(),scope:scope.clone()},
-                ("disable",[group,scope]) if options.confirm=>CloudAction::Disable{group:group.clone(),scope:scope.clone()},
-                ("import",[group,scope]) if options.confirm=>CloudAction::Import{group:group.clone(),scope:scope.clone()},
-                ("pull",[group,scope]) if options.confirm=>CloudAction::Pull{group:group.clone(),scope:scope.clone()},
-                ("decide",[group,scope,head,source,decision,key]) if options.confirm=>CloudAction::Decide{group:group.clone(),scope:scope.clone(),head:head.clone(),source:source.clone(),decision:decision.clone(),key:key.clone()},
-                _=>return Err(ApiError::Config("Inspect the installed scope first. Supply GROUP SCOPE_DIGEST and --confirm for changes, plus HEAD SOURCE ACTION KEY for a decision.".into()).into()),
+            let operation = match (action.as_str(), arguments) {
+                ("installed", []) => CloudAction::Inspect,
+                ("rollback", []) if options.confirm => CloudAction::Rollback,
+                (operation, [group, scope]) if options.confirm => {
+                    let group = group.clone();
+                    let scope = scope.clone();
+                    match operation {
+                        "enable" => CloudAction::Enable { group, scope },
+                        "disable" => CloudAction::Disable { group, scope },
+                        "import" => CloudAction::Import { group, scope },
+                        "pull" => CloudAction::Pull { group, scope },
+                        "retry" => CloudAction::Retry { group, scope },
+                        _ => {
+                            return Err(
+                                ApiError::Config("Unknown installed cloud action".into()).into()
+                            );
+                        }
+                    }
+                }
+                ("decide", [group, scope, head, source, decision, key]) if options.confirm => {
+                    CloudAction::Decide {
+                        group: group.clone(),
+                        scope: scope.clone(),
+                        head: head.clone(),
+                        source: source.clone(),
+                        decision: decision.clone(),
+                        key: key.clone(),
+                    }
+                }
+                _ => {
+                    return Err(ApiError::Config(
+                        "Inspect the installed scope and confirm the requested operation".into(),
+                    )
+                    .into());
+                }
             };
             print_json(&lib.cloud_panel(id, &client, user, local.app_id(), operation)?)?;
             return Ok(());

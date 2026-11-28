@@ -234,6 +234,54 @@ impl Change {
         }
         Ok(())
     }
+    /// Restore the original file from journaled bytes, including a restart
+    /// between moving the original aside and publishing its replacement.
+    pub(super) fn rollback(&self, id: Uuid) -> Result<(), LibraryError> {
+        let (parent, target) = match Parent::pin(&self.root, &self.relative) {
+            Err(LibraryError::Io(e))
+                if e.kind() == std::io::ErrorKind::NotFound && self.before.is_none() =>
+            {
+                return Ok(());
+            }
+            result => result?,
+        };
+        let backup = format!(".app-depot-{id}.original");
+        let staged = format!(".app-depot-{id}.incoming");
+        let saved = parent.bytes(&backup)?;
+        if saved.is_some() && saved != self.before {
+            return Err(invalid("Original backup changed during recovery"));
+        }
+        let reverse = Self {
+            root: self.root.clone(),
+            relative: self.relative.clone(),
+            before: self.after.clone(),
+            after: self.before.clone(),
+        };
+        let reverse_id = Uuid::from_u128(id.as_u128() ^ (1u128 << 127));
+        if parent.bytes(&target)?.is_none() && saved.is_some() {
+            parent.rename(&backup, &target)?;
+        }
+        reverse.apply(reverse_id)?;
+        reverse.finish(reverse_id)?;
+        if let Some(bytes) = parent.bytes(&backup)? {
+            if Some(&bytes) != self.before.as_ref() {
+                return Err(invalid("Unexpected backup contents"));
+            }
+            std::fs::remove_file(parent.path.join(&backup))?;
+        }
+        if let Some(bytes) = parent.bytes(&staged)? {
+            if !self
+                .after
+                .as_deref()
+                .is_some_and(|expected| expected.starts_with(&bytes))
+            {
+                return Err(invalid("Unexpected staging contents"));
+            }
+            std::fs::remove_file(parent.path.join(staged))?;
+        }
+        parent.sync()
+    }
+
     pub fn finish(&self, id: Uuid) -> Result<(), LibraryError> {
         let (parent, target) = Parent::pin(&self.root, &self.relative)?;
         if parent.bytes(&target)? != self.after {
@@ -364,6 +412,26 @@ pub(super) fn changes(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rollback_recovers_finalized_and_unpublished_files() {
+        let root = tempfile::tempdir().unwrap();
+        let change = Change {
+            root: root.path().into(),
+            relative: "slot".into(),
+            before: Some(b"original".to_vec()),
+            after: Some(b"new".to_vec()),
+        };
+        let id = Uuid::new_v4();
+        std::fs::write(root.path().join("slot"), b"original").unwrap();
+        change.apply(id).unwrap();
+        change.finish(id).unwrap();
+        change.rollback(id).unwrap();
+        change.rollback(id).unwrap();
+        assert_eq!(
+            std::fs::read(root.path().join("slot")).unwrap(),
+            b"original"
+        );
+    }
     #[test]
     fn completes_partial_verified_stage_on_restart() {
         let root = tempfile::tempdir().unwrap();

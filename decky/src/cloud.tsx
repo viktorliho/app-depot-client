@@ -7,7 +7,7 @@ type Group = {
   binding: {status: string; sources: {root: string; path: string; type: string; include?: string[]; exclude?: string[]; depth?:number; files?: string[]; properties?: {section:string;key:string}[]}[]};
   localStatus: string; head: Revision | null; history: Revision[];
 };
-export type CloudReport = {groups: Group[]};
+export type CloudReport = {groups: Group[]; interrupted?:boolean};
 export type CloudAction = {action: string; group?:string; scope?:string; head?:string; source?:string; decision?:string; key?:string};
 
 export function CloudSaves({request}:{request:(action:CloudAction)=>Promise<CloudReport>}) {
@@ -25,6 +25,7 @@ export function CloudSaves({request}:{request:(action:CloudAction)=>Promise<Clou
   return <>
     <PanelSectionRow><ButtonItem disabled={busy} onClick={()=>void run({action:'inspect'})}>{busy?'Checking Cloud Saves…':'Cloud Saves'}</ButtonItem></PanelSectionRow>
     {message&&<PanelSectionRow>{message}</PanelSectionRow>}
+    {data?.interrupted&&<PanelSectionRow><ButtonItem disabled={busy} onClick={()=>confirm('Undo interrupted restore?','Restore local files from before this operation.',{action:'rollback'})}>Undo interrupted restore</ButtonItem></PanelSectionRow>}
     {data?.groups.length===0&&<PanelSectionRow>No applicable save groups for the installed build.</PanelSectionRow>}
     {data?.groups.map(g=>{
       const target={group:g.groupId,scope:g.scopeDigest};
@@ -39,7 +40,7 @@ export function CloudSaves({request}:{request:(action:CloudAction)=>Promise<Clou
           {g.history.map(r=><React.Fragment key={r.id}>
             <PanelSectionRow>{new Date(r.createdAt*1000).toLocaleString()} · {r.id.slice(0,8)}{r.conflict?' · Conflict':''}</PanelSectionRow>
             {g.head && r.id!==g.head.id && (r.conflict?['keepHead','useAlternative']:['restore']).map(decision=>{
-              const label=({keepHead:'Keep current revision',useAlternative:'Use alternative revision',restore:'Restore revision'})[decision];
+              const label=({keepHead:'Use current cloud saves and remove alternative-only local entries',useAlternative:'Use alternative revision',restore:'Restore revision'})[decision];
               return <PanelSectionRow key={decision}><ButtonItem disabled={busy} onClick={()=>confirm(label!,r.id,{...target,action:'decide',source:r.id,head:g.head!.id,decision,key:crypto.randomUUID()})}>{label}</ButtonItem></PanelSectionRow>;
             })}
           </React.Fragment>)}

@@ -49,6 +49,13 @@ impl Desktop {
                 ui.label(e);
             }
             Some(Ok(report)) => {
+                if report["interrupted"] == true && ui.button("Undo interrupted restore").clicked()
+                {
+                    panel.confirm = Some((
+                        "Restore the local files from before this operation".into(),
+                        CloudAction::Rollback,
+                    ));
+                }
                 let groups = report["groups"]
                     .as_array()
                     .map(Vec::as_slice)
@@ -132,7 +139,7 @@ impl Desktop {
                                     let decisions: &[(&str, &str)] = if revision["conflict"] == true
                                     {
                                         &[
-                                            ("Keep current revision", "keepHead"),
+                                            ("Use current cloud saves and remove alternative-only local entries", "keepHead"),
                                             ("Use alternative revision", "useAlternative"),
                                         ]
                                     } else {
