@@ -501,8 +501,15 @@ fn play(options: &Options, mut library: Library, id: &str, app: &str) -> Result<
             .iter()
             .position(|choice| choice_key(choice) == *saved)
     });
-    let fast =
-        selected.or_else(|| (choices.len() == 1 && choices[0].status == "Ready").then_some(0));
+    let mut ready = choices
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.status == "Ready")
+        .map(|(i, _)| i);
+    let sole_ready = ready.next().filter(|_| ready.next().is_none());
+    let fast = selected
+        .filter(|i| choices[*i].status == "Ready")
+        .or(sole_ready);
     if let Some(i) = fast
         && choices[i].status == "Ready"
     {
@@ -514,7 +521,7 @@ fn play(options: &Options, mut library: Library, id: &str, app: &str) -> Result<
     let paths = library.paths.clone();
     let ui_profile = profile.clone();
     let choice = handheld::run(name, paths, ui_profile, stop.clone(), move |session| {
-        let choices = candidates(&library, &profile, &app)?;
+        let mut choices = candidates(&library, &profile, &app)?;
         // A cancellation may finish an atomic activation before control returns.
         if choices.len() == 1 && choices[0].status == "Ready" {
             return Ok(choices[0].clone());
@@ -529,12 +536,13 @@ fn play(options: &Options, mut library: Library, id: &str, app: &str) -> Result<
             events.lock().unwrap().observe(id, event)
         }));
         if selected.is_none()
+            && !choices.iter().any(|c| c.status == "Ready")
             && let Some(choice) = manifest::first_play(
                 &mut library,
                 &profile,
                 &app,
                 &session_name,
-                &choices,
+                &mut choices,
                 session,
             )?
         {

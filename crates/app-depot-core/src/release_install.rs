@@ -209,7 +209,28 @@ mod coordinator {
             if plan.platform == "windows/x86_64" {
                 return self.application_runtime(_profile, &plan.app_id).is_ok();
             }
-            crate::launch::host() == Some(&plan.platform)
+            crate::selection::Host::detect()
+                .native_rank(&plan.platform)
+                .is_some()
+        }
+        pub(crate) fn check_install_direction(
+            &self,
+            profile: &ServerProfileId,
+            plan: &Plan,
+        ) -> Result<(), LibraryError> {
+            let other_platform: bool = self.conn.query_row("SELECT EXISTS(SELECT 1 FROM release_installations i JOIN installation_generations g ON g.installation_id=i.id JOIN installation_plans p ON p.id=g.plan_id WHERE i.profile_id=?1 AND i.app_id=?2 AND g.state<>'Retired' AND json_extract(p.plan_json,'$.platform')<>?3)",params![profile.0,plan.app_id,plan.platform],|r|r.get(0))?;
+            if other_platform {
+                return Err(invalid(
+                    "Remove the installed platform build before changing platforms",
+                ));
+            }
+            let legacy_sibling:bool=self.conn.query_row("SELECT EXISTS(SELECT 1 FROM installations WHERE profile_id=?1 AND app_id=?2 AND release_id<>?3 AND state<>'Removed')",params![profile.0,plan.app_id,plan.release_id],|r|r.get(0))?;
+            if legacy_sibling {
+                return Err(invalid(
+                    "Remove the existing working copy before installing another release",
+                ));
+            }
+            Ok(())
         }
         /// Explicit install/retry. No prerequisite execution or launch occurs here.
         pub fn install_saved_plan(
@@ -233,6 +254,7 @@ mod coordinator {
             if !self.accepts_plan_platform(profile, &plan) {
                 return Err(invalid("installation platform does not match this host"));
             }
+            self.check_install_direction(profile, &plan)?;
             let layout = destination_layout(&plan)?;
             let files = plan.files.as_ref().expect("Standard plan");
             let mut sources: BTreeMap<(&str, &str), Vec<&Source>> = BTreeMap::new();
@@ -385,6 +407,19 @@ mod coordinator {
                 "UPDATE release_installations SET active_generation=?2 WHERE id=?1",
                 params![installation, generation],
             )?;
+            // Keep previous payloads and ownership records intact. Switch Play only
+            // after the new release has completed all prerequisites.
+            tx.execute("UPDATE installation_generations SET state='Retired' WHERE id IN (
+                SELECT old.active_generation FROM release_installations old JOIN release_installations current
+                ON old.profile_id=current.profile_id AND old.app_id=current.app_id AND old.id<>current.id
+                JOIN installation_generations previous ON previous.id=old.active_generation
+                JOIN installation_plans op ON op.id=previous.plan_id
+                JOIN installation_generations ready ON ready.id=current.active_generation
+                JOIN installation_plans np ON np.id=ready.plan_id
+                WHERE current.id=?1 AND json_extract(op.plan_json,'$.platform')=json_extract(np.plan_json,'$.platform'))",[installation])?;
+            tx.execute("UPDATE release_installations SET active_generation=NULL WHERE active_generation IN (SELECT id FROM installation_generations WHERE state='Retired') AND (profile_id,app_id)=(SELECT profile_id,app_id FROM release_installations WHERE id=?1)",[installation])?;
+            tx.execute("INSERT OR REPLACE INTO library_meta(key,value) SELECT 'platform/'||i.profile_id||'/'||i.app_id,json_extract(p.plan_json,'$.platform') FROM release_installations i JOIN installation_generations g ON g.id=i.active_generation JOIN installation_plans p ON p.id=g.plan_id WHERE i.id=?1",[installation])?;
+            tx.execute("UPDATE library_meta SET value=(SELECT release_id FROM release_installations WHERE id=?1) WHERE key=(SELECT 'release-choice/'||profile_id||'/'||app_id FROM release_installations WHERE id=?1)",[installation])?;
             Ok(())
         }
 
@@ -1573,6 +1608,83 @@ mod tests {
         }
         json!({"associationId":association,"artifactId":artifact,"fileId":if tree{Some(file_id)}else{None},"sha256":hash,"size":bytes.len(),"executable":!tree})
     }
+    #[test]
+    fn new_release_activates_after_install_and_retains_previous_payload() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut lib = Library::open(LibraryPaths {
+            metadata: temp.path().join("meta"),
+            content: temp.path().join("content"),
+        })
+        .unwrap();
+        let profile = lib
+            .add_profile("fixture", "http://localhost:8787", false)
+            .unwrap()
+            .id;
+        let app = id();
+        lib.conn
+            .execute(
+                "INSERT INTO apps VALUES(?1,?2,'{}',0)",
+                params![profile.0, app],
+            )
+            .unwrap();
+        #[cfg(windows)]
+        let (platform, programs) = (
+            "windows/x86",
+            ["SysWOW64/cmd.exe", "SysWOW64/whoami.exe"].map(|name| {
+                std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(name)
+            }),
+        );
+        #[cfg(target_os = "linux")]
+        let (platform, programs) = (
+            crate::launch::host().unwrap(),
+            ["/bin/true", "/bin/false"].map(std::path::PathBuf::from),
+        );
+        let mut previous: Option<(String, std::path::PathBuf)> = None;
+        for (version, program) in programs.iter().enumerate() {
+            let release = id();
+            lib.conn
+                .execute(
+                    "INSERT INTO releases VALUES(?1,?2,?3,'{}',0)",
+                    params![profile.0, release, app],
+                )
+                .unwrap();
+            let filename = if version == 0 {
+                "first.exe"
+            } else {
+                "second.exe"
+            };
+            let file = source(&lib, &profile, &release, &fs::read(program).unwrap(), false);
+            let plan = json!({"version":1,"appId":app,"releaseId":release,"revisionId":id(),"platform":platform,"selections":{},"unresolved":[],"files":{(filename):file},"directories":[],"prerequisites":[],"launch":{"method":"NativePortableV1","associationId":file["associationId"],"entryPointId":"play","revisionId":id(),"path":filename,"workingDirectory":"","arguments":[]}});
+            let saved = save(&lib, &profile, &plan);
+            let installed = lib.install_saved_plan(&profile, &saved, None).unwrap();
+            let active = installed.active_generation.unwrap();
+            let candidate = lib
+                .manifest_launch_candidate(&profile, &release)
+                .unwrap()
+                .unwrap();
+            assert_eq!(candidate.status, "Ready");
+            assert_eq!(candidate.artifact_id, file["artifactId"]);
+            assert_eq!(candidate.target.as_deref(), Some(filename));
+            if let Some((old_release, old_path)) = previous.take() {
+                assert!(
+                    lib.manifest_launch_candidate(&profile, &old_release)
+                        .unwrap()
+                        .is_none()
+                );
+                assert!(std::path::Path::new(&old_path).is_file());
+            }
+            previous = Some((
+                release,
+                lib.paths
+                    .content
+                    .join("apps")
+                    .join(active)
+                    .join("payload")
+                    .join(filename),
+            ));
+        }
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn generation_activation_recovery_launch_and_retention() {

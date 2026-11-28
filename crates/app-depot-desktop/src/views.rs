@@ -874,13 +874,7 @@ impl Desktop {
         interaction
             .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &view.app.name));
         interaction.context_menu(|ui| {
-            for release in view
-                .releases
-                .iter()
-                .filter(|r| crate::manifest_ui::declared(r))
-            {
-                self.manifest_action(ui, release, &view.app.name);
-            }
+            self.manifest_browse_action(ui, view);
             if ui.button("View details").clicked() {
                 self.selected_app = Some(view.app.id.clone());
                 ui.close();
@@ -909,7 +903,7 @@ impl Desktop {
             .iter()
             .flat_map(|release| &release.associations)
             .any(|item| self.is_verified(&item.association.id));
-        let status = if view.releases.iter().any(crate::manifest_ui::declared) {
+        let status = if view.releases.iter().any(|r| r.direction.is_ok()) {
             "Installation available"
         } else if verified {
             "In your library"
@@ -1001,13 +995,7 @@ impl Desktop {
             );
         }
         interaction.context_menu(|ui| {
-            for release in view
-                .releases
-                .iter()
-                .filter(|r| crate::manifest_ui::declared(r))
-            {
-                self.manifest_action(ui, release, &view.app.name);
-            }
+            self.manifest_browse_action(ui, view);
 
             if ui.button("View details").clicked() {
                 self.selected_app = Some(view.app.id.clone());
@@ -1212,8 +1200,8 @@ impl Desktop {
                             ui.menu_button("Choose Play", |ui| self.play_options_menu(ui, &ready));
                         } else if let Some(process) = candidates.find(|c| matches!(c.status.as_str(), "Running" | "ProcessUnknown")) {
                             ui.label(&process.reason);
-                        } else if let Some(release)=view.releases.first().filter(|r|view.releases.len()==1 && crate::manifest_ui::declared(r)) {
-                            self.manifest_action(ui,release,&view.app.name);
+                        } else if view.releases.iter().any(|r|r.direction.is_ok()) {
+                            self.manifest_browse_action(ui,&view);
                         } else if let Some(release)=view.releases.first().filter(|_|view.releases.len()==1)
                             && let Some(item)=release.associations.first().filter(|_|release.associations.len()==1)
                             && let Some(artifact)=&item.artifact
@@ -1234,6 +1222,7 @@ impl Desktop {
                                 else {"Choose a release and artifact below"};
                             ui.label(RichText::new(message).color(palette.muted));
                         }
+                        if let Some(update)=view.releases.iter().find(|r|r.update) && ui.button(format!("Update to {}", update.release.version.as_deref().unwrap_or(&update.release.id))).clicked() { self.open_manifest(update,&view.app.name); }
                         if !worker::WINDOWS_INSTALL_ONLY && view.releases.iter().flat_map(|r|&r.associations).any(|a|self.is_verified(&a.association.id)) {
                             ui.add_space(8.0);
                             ui.menu_button("Manage local content", |ui| {
@@ -1273,14 +1262,13 @@ impl Desktop {
             }
             if let Some(phase)=self.local_operations.get(&view.app.id){ui.horizontal(|ui|{ui.spinner();ui.label(phase);});}
             ui.add_space(24.0);
-            ui.label(RichText::new("Releases").size(23.0).strong());
-            ui.label(RichText::new("Choose the exact release and download you want.").size(15.0).color(palette.muted)); ui.add_space(12.0);
+            ui.collapsing("Release history and artifacts", |ui| {
             if view.releases.is_empty() { ui.label("No releases are available in the saved catalog."); }
             for (r_index,release) in view.releases.iter().enumerate() {
                 design::surface(ui).show(ui,|ui| {
                     ui.set_width((ui.available_width()-36.0).max(300.0));
                     let version=release.release.version.as_deref().filter(|s|!s.is_empty()).map_or_else(||format!("Release {}",r_index+1),|v|format!("Version {v}"));
-                    egui::CollapsingHeader::new(RichText::new(version).size(19.0).strong()).id_salt(&release.release.id).default_open(r_index==0).show(ui,|ui| {
+                    egui::CollapsingHeader::new(RichText::new(format!("{} · {}",version,release.release.build_platform().unwrap_or("Unscoped"))).size(19.0).strong()).id_salt(&release.release.id).default_open(r_index==0).show(ui,|ui| {
                         ui.label(RichText::new(format!("{} · {} download choice{}",release.release.state,release.associations.len(),if release.associations.len()==1{""}else{"s"})).size(14.0).color(palette.muted));
                         if let Some(snapshot)=&release.declaration
                             && let Ok(Some(info))=snapshot.release.convention::<ReleaseConvention>() {
@@ -1334,6 +1322,7 @@ impl Desktop {
                     });
                 }); ui.add_space(9.0);
             }
+            });
         });
     }
     #[cfg(windows)]
@@ -2345,6 +2334,7 @@ impl Desktop {
                                 let path = runtime.executable();
                                 if ui.selectable_value(&mut self.prefs.windows_runtime, Some(path.to_owned()), path.display().to_string()).changed() {
                                     self.remember();
+                                    self.send(Command::Refresh(self.active.clone()));
                                 }
                             }
                         });

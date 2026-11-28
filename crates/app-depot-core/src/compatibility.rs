@@ -204,28 +204,59 @@ impl crate::library::Library {
         format!("compatibility/{}/{app}", profile.0)
     }
 
+    pub fn bound_runtime_path(
+        &self,
+        profile: &crate::ServerProfileId,
+        app: &str,
+    ) -> Result<Option<PathBuf>, crate::library::LibraryError> {
+        use rusqlite::OptionalExtension;
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT value FROM library_meta WHERE key=?1",
+                [Self::binding_key(profile, app)],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .map(PathBuf::from))
+    }
+    /// An existing application binding takes precedence over the device default.
+    pub fn selected_runtime(
+        &self,
+        profile: &crate::ServerProfileId,
+        app: &str,
+        default: Option<&Path>,
+        available: &[Runtime],
+    ) -> Result<Option<Runtime>, crate::library::LibraryError> {
+        let bound = self.bound_runtime_path(profile, app)?;
+        let path = bound.as_deref().or(default);
+        Ok(match path {
+            Some(path) => available
+                .iter()
+                .find(|runtime| runtime.executable() == path),
+            None => available.first(),
+        }
+        .cloned())
+    }
+
     pub fn application_runtime(
         &self,
         profile: &crate::ServerProfileId,
         app: &str,
     ) -> Result<ApplicationRuntime, crate::library::LibraryError> {
-        use crate::library::LibraryError;
-        use rusqlite::OptionalExtension;
-        let key = Self::binding_key(profile, app);
-        let path: String = self
-            .conn
-            .query_row("SELECT value FROM library_meta WHERE key=?1", [&key], |r| {
-                r.get(0)
-            })
-            .optional()?
-            .ok_or_else(|| {
-                LibraryError::Invalid("Application has no selected compatibility runtime".into())
-            })?;
+        let path = self.bound_runtime_path(profile, app)?.ok_or_else(|| {
+            crate::library::LibraryError::Invalid(
+                "Application has no selected compatibility runtime".into(),
+            )
+        })?;
         let runtime = discover()
             .into_iter()
-            .find(|r| r.executable() == Path::new(&path))
+            .find(|r| r.executable() == path)
             .ok_or_else(|| {
-                LibraryError::Invalid(format!("Installed runtime is unavailable: {path}"))
+                crate::library::LibraryError::Invalid(format!(
+                    "Installed runtime is unavailable: {}",
+                    path.display()
+                ))
             })?;
         let data = self
             .paths
@@ -271,6 +302,7 @@ impl crate::library::Library {
                 "Expected Windows installation plan".into(),
             ));
         }
+        self.check_install_direction(profile, &plan)?;
         let key = Self::binding_key(profile, &plan.app_id);
         let selected = selected
             .to_str()

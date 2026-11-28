@@ -55,6 +55,8 @@ pub(crate) fn complete(manifest: &Manifest, selections: &Selections) -> bool {
 
 pub(crate) struct InstallDialog {
     pub platform: String,
+    pub runtime: Option<std::path::PathBuf>,
+    pub remember_release: bool,
     pub request: u64,
     pub profile: ServerProfileId,
     pub release: String,
@@ -86,25 +88,10 @@ impl InstallDialog {
 
 impl Desktop {
     fn install_platform(&self, release: &ReleaseView) -> Option<&'static str> {
-        let host = crate::worker::manifest_platform()?;
-        let platforms = release
-            .declaration
-            .as_ref()
-            .and_then(|d| {
-                d.release
-                    .convention::<app_depot_core::models::ReleaseConvention>()
-                    .ok()
-                    .flatten()
-            })
-            .and_then(|v| v.platforms)
-            .unwrap_or_default();
-        if platforms.is_empty() || platforms.iter().any(|p| p == host) {
-            return Some(host);
-        }
-        (cfg!(all(target_os = "linux", target_arch = "x86_64"))
-            && self.prefs.windows_runtime.is_some()
-            && platforms.iter().any(|p| p == "windows/x86_64"))
-        .then_some("windows/x86_64")
+        self.direction(release).map(|d| d.platform)
+    }
+    fn direction(&self, release: &ReleaseView) -> Option<app_depot_core::selection::Direction> {
+        release.direction.ok()
     }
     pub(crate) fn open_manifest(&mut self, release: &ReleaseView, title: &str) {
         let Some(profile) = self.active.clone() else {
@@ -117,6 +104,14 @@ impl Desktop {
             Ok(Some(manifest)) if !manifest.recipe_payload => {
                 self.manifest_request += 1;
                 self.install_dialog = Some(InstallDialog {
+                    remember_release: self
+                        .snapshot
+                        .apps
+                        .iter()
+                        .find(|a| a.app.id == release.release.app_id)
+                        .and_then(|a| a.releases.iter().find(|r| r.direction.is_ok()))
+                        .is_some_and(|r| r.release.id != release.release.id),
+                    runtime: release.runtime_path.clone(),
                     platform: self.install_platform(release).unwrap_or_default().into(),
                     request: self.manifest_request,
                     profile,
@@ -152,6 +147,14 @@ impl Desktop {
     ) {
         self.manifest_request += 1;
         let mut dialog = InstallDialog {
+            remember_release: false,
+            runtime: self
+                .snapshot
+                .apps
+                .iter()
+                .flat_map(|a| &a.releases)
+                .find(|r| r.release.id == release)
+                .and_then(|r| r.runtime_path.clone()),
             platform: plan.plan["platform"].as_str().unwrap_or_default().into(),
             request: self.manifest_request,
             profile: plan.profile_id.clone(),
@@ -234,7 +237,65 @@ impl Desktop {
         if !valid {
             ui.label("Installation configuration unavailable or unsupported");
         } else if !compatible {
-            ui.label("Installation unavailable on this device");
+            ui.label(
+                release
+                    .direction
+                    .err()
+                    .unwrap_or("Installation unavailable on this device"),
+            );
+        }
+    }
+    fn build_action(&mut self, ui: &mut egui::Ui, release: &ReleaseView, name: &str) {
+        if declared(release) {
+            self.manifest_action(ui, release, name);
+            return;
+        }
+        let candidates: Vec<_> = self
+            .snapshot
+            .launches
+            .iter()
+            .filter(|c| {
+                c.release_id == release.release.id
+                    && matches!(
+                        c.status.as_str(),
+                        "Ready" | "PreparationRequired" | "NotDownloaded"
+                    )
+            })
+            .cloned()
+            .collect();
+        for candidate in &candidates {
+            let action = if candidate.status == "NotDownloaded" {
+                "Download"
+            } else {
+                "Play"
+            };
+            let label = if candidates.len() == 1 {
+                action.to_string()
+            } else {
+                format!(
+                    "{action} {}",
+                    candidate.label.as_deref().unwrap_or(&candidate.entry_id)
+                )
+            };
+            if ui.button(label).clicked() {
+                if candidate.status == "NotDownloaded" {
+                    if let Some(artifact) = release
+                        .associations
+                        .iter()
+                        .find(|a| a.association.id == candidate.association_id)
+                        .and_then(|a| a.artifact.as_ref())
+                    {
+                        self.send(Command::Download {
+                            profile: candidate.profile_id.clone(),
+                            release: candidate.release_id.clone(),
+                            association: candidate.association_id.clone(),
+                            kind: artifact.kind.clone(),
+                        });
+                    }
+                } else {
+                    self.start_candidate(candidate);
+                }
+            }
         }
     }
     pub(crate) fn manifest_browse_action(
@@ -242,21 +303,46 @@ impl Desktop {
         ui: &mut egui::Ui,
         app: &crate::worker::AppView,
     ) {
-        let releases: Vec<_> = app.releases.iter().filter(|r| declared(r)).collect();
-        if releases.len() == 1 {
-            self.manifest_action(ui, releases[0], &app.app.name);
-        } else if !releases.is_empty() {
-            ui.menu_button("Install…", |ui| {
-                for (i, r) in releases.iter().enumerate() {
-                    ui.label(
-                        r.release
-                            .version
-                            .clone()
-                            .unwrap_or_else(|| format!("Release {}", i + 1)),
-                    );
-                    self.manifest_action(ui, r, &app.app.name);
+        let releases: Vec<_> = app
+            .releases
+            .iter()
+            .filter_map(|r| self.direction(r).map(|d| (d, r)))
+            .collect();
+
+        if let Some(((direction, release), alternatives)) = releases.split_first() {
+            ui.label(format!(
+                "{} · {} · {}",
+                release
+                    .release
+                    .version
+                    .as_deref()
+                    .unwrap_or(&release.release.id),
+                direction.platform,
+                if direction.rank == 2 {
+                    release.runtime.as_deref().unwrap_or("Windows runtime")
+                } else {
+                    "Native"
                 }
-            });
+            ));
+            self.build_action(ui, release, &app.app.name);
+            if !alternatives.is_empty() {
+                ui.menu_button("Other compatible builds", |ui| {
+                    for (direction, release) in alternatives {
+                        ui.label(format!(
+                            "{} · {}",
+                            release
+                                .release
+                                .version
+                                .as_deref()
+                                .unwrap_or(&release.release.id),
+                            direction.platform
+                        ));
+                        self.build_action(ui, release, &app.app.name);
+                    }
+                });
+            }
+        } else {
+            ui.label("No compatible installation available");
         }
     }
 
@@ -270,6 +356,15 @@ impl Desktop {
         let mut close = false;
         egui::Window::new(format!("Install {}",d.title)).collapsible(false).resizable(true).default_width(530.0).open(&mut open).show(ctx,|ui|{
             egui::ScrollArea::vertical().max_height(480.0).show(ui,|ui|{
+                ui.label(format!("Platform · {}",d.platform));
+                if let Some(runtime)=&d.runtime && d.platform.starts_with("windows/") {
+                    ui.label(format!("Runtime · {}",runtime.display()));
+                    if d.generation.is_none() && self.snapshot.runtimes.len()>1 && self.snapshot.apps.iter().flat_map(|a|&a.releases).find(|r|r.release.id==d.release).is_some_and(|r|!r.runtime_bound) {
+                        ui.collapsing("Runtime options",|ui|{
+                            for path in &self.snapshot.runtimes { ui.selectable_value(&mut d.runtime,Some(path.clone()),path.display().to_string()); }
+                        });
+                    }
+                }
                 if let Some(error)=&d.error {ui.label(egui::RichText::new(error).color(design::palette(ui).error));}
                 if let Some(plan)=&d.plan {
                     let parsed: Result<installation::Plan,_>=serde_json::from_value(plan.plan.clone());
@@ -299,7 +394,7 @@ impl Desktop {
                         if d.manifest.is_some() && ui.button("Back to options").clicked(){d.plan=None;return;}
                         if p.recipe.is_some(){ui.label("Derived installation is unavailable.");}
                         else if ui.add_enabled(!d.busy && !self.local_operations.contains_key(&crate::worker::standard_operation_key(&d.profile,&d.release)) && (d.generation.is_none() || d.selected.is_empty() || executor_available),design::primary(if d.retry{"Authorize retry"}else if d.generation.is_some(){"Confirm prerequisites"}else if !d.selected.is_empty() && !executor_available{"Confirm and prepare files"}else{"Confirm installation"},design::palette(ui))).clicked(){
-                            self.send(Command::InstallManifest {profile:d.profile.clone(),release:d.release.clone(),plan:plan.id.clone(),fingerprint:plan.fingerprint.clone(),selected:d.selected.clone(),generation:d.generation.clone(),retry:d.retry});
+                            self.send(Command::InstallManifest {remember_release:d.remember_release, #[cfg(target_os="linux")] runtime:d.runtime.clone(), profile:d.profile.clone(),release:d.release.clone(),plan:plan.id.clone(),fingerprint:plan.fingerprint.clone(),selected:d.selected.clone(),generation:d.generation.clone(),retry:d.retry});
                             self.local_operations.insert(crate::worker::standard_operation_key(&d.profile,&d.release),"Preparing installation".into());
                             self.screen=crate::Screen::Library;close=true;
                         }
@@ -667,6 +762,8 @@ mod tests {
         let profile = ServerProfileId("fixture".into());
         let manifest:Manifest=serde_json::from_value(json!({"version":1,"options":[{"id":"lang","name":"Language","required":true,"language":true,"choices":[{"id":"en","name":"English","payload":[]}]}],"localization":{"mode":"selectable"}})).unwrap();
         desktop.install_dialog = Some(InstallDialog {
+            remember_release: false,
+            runtime: None,
             platform: "linux/x86_64".into(),
             request: 1,
             profile: profile.clone(),

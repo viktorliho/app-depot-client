@@ -45,6 +45,11 @@ pub struct AssociationView {
 pub struct ReleaseView {
     pub release: Release,
     pub associations: Vec<AssociationView>,
+    pub runtime: Option<String>,
+    pub runtime_path: Option<PathBuf>,
+    pub runtime_bound: bool,
+    pub update: bool,
+    pub direction: Result<app_depot_core::selection::Direction, &'static str>,
     pub declaration: Option<DeclarationSnapshot>,
 }
 
@@ -73,6 +78,7 @@ pub struct Snapshot {
     #[cfg(windows)]
     pub update_occupancy_clear: Option<bool>,
     pub library_data: PathBuf,
+    pub runtimes: Vec<PathBuf>,
     pub library_content: PathBuf,
 }
 
@@ -87,6 +93,9 @@ pub enum Command {
         selections: Selections,
     },
     InstallManifest {
+        remember_release: bool,
+        #[cfg(target_os = "linux")]
+        runtime: Option<PathBuf>,
         profile: ServerProfileId,
         release: String,
         plan: String,
@@ -655,15 +664,48 @@ pub(crate) fn snapshot(
         }
     }
     if let Some(id) = selected {
+        #[cfg(target_os = "linux")]
+        let available = app_depot_core::compatibility::discover();
+        #[cfg(target_os = "linux")]
+        let default = crate::preferences::load(&lib.paths.metadata)?.windows_runtime;
+        #[cfg(target_os = "linux")]
+        {
+            result.runtimes = available
+                .iter()
+                .map(|r| r.executable().to_owned())
+                .collect();
+        }
         for row in lib.cached_apps(id).map_err(|e| e.to_string())? {
+            #[cfg(target_os = "linux")]
+            let selected_runtime = lib
+                .selected_runtime(id, &row.value.id, default.as_deref(), &available)
+                .map_err(|e| e.to_string())?;
+            #[cfg(target_os = "linux")]
+            let runtime_path = selected_runtime.as_ref().map(|r| r.executable().to_owned());
+            #[cfg(not(target_os = "linux"))]
+            let runtime_path = None;
+            #[cfg(target_os = "linux")]
+            let runtime = selected_runtime.map(|r| match r {
+                app_depot_core::compatibility::Runtime::Wine(_) => "Wine".to_string(),
+                app_depot_core::compatibility::Runtime::Proton { .. } => "Proton".to_string(),
+            });
+            #[cfg(not(target_os = "linux"))]
+            let runtime: Option<String> = None;
+            #[cfg(target_os = "linux")]
+            let runtime_bound = lib
+                .bound_runtime_path(id, &row.value.id)
+                .map_err(|e| e.to_string())?
+                .is_some();
+            #[cfg(not(target_os = "linux"))]
+            let runtime_bound = false;
             let mut releases = Vec::new();
             for release in lib
-                .cached_releases(id, &row.value.id)
+                .application_builds(id, &row.value.id, runtime.is_some())
                 .map_err(|e| e.to_string())?
             {
                 let mut associations = Vec::new();
                 for association in lib
-                    .cached_associations(id, &release.value.id)
+                    .cached_associations(id, &release.release.id)
                     .map_err(|e| e.to_string())?
                 {
                     let artifact = lib
@@ -676,11 +718,13 @@ pub(crate) fn snapshot(
                     });
                 }
                 releases.push(ReleaseView {
-                    declaration: lib
-                        .cached_snapshot(id, &release.value.id)
-                        .map_err(|e| e.to_string())?
-                        .map(|v| v.value),
-                    release: release.value,
+                    runtime: runtime.clone(),
+                    runtime_path: runtime_path.clone(),
+                    runtime_bound,
+                    update: release.update,
+                    declaration: release.snapshot,
+                    direction: release.direction,
+                    release: release.release,
                     associations,
                 });
             }
@@ -825,6 +869,9 @@ fn operation(
             return Ok(false);
         }
         Command::InstallManifest {
+            remember_release,
+            #[cfg(target_os = "linux")]
+            runtime,
             profile,
             release,
             plan,
@@ -881,19 +928,34 @@ fn operation(
                     .map_err(|e| e.to_string())
                     .and_then(|mut lib| {
                         #[cfg(target_os = "linux")]
-                        if lib
+                        let saved = lib
                             .prerequisite_requirements(&profile, &plan)
-                            .map_err(|e| e.to_string())?
-                            .plan["platform"]
-                            == "windows/x86_64"
-                        {
-                            let selected = crate::preferences::load(&lib.paths.metadata)?
-                                .windows_runtime
-                                .ok_or("Select a Windows runtime in Settings")?;
+                            .map_err(|e| e.to_string())?;
+                        #[cfg(target_os = "linux")]
+                        if saved.plan["platform"] == "windows/x86_64" {
+                            let app = saved.plan["appId"]
+                                .as_str()
+                                .ok_or("Missing plan application")?;
+                            let default =
+                                crate::preferences::load(&lib.paths.metadata)?.windows_runtime;
+                            let runtime = lib
+                                .selected_runtime(
+                                    &profile,
+                                    app,
+                                    runtime.as_deref().or(default.as_deref()),
+                                    &app_depot_core::compatibility::discover(),
+                                )
+                                .map_err(|e| e.to_string())?
+                                .ok_or("Selected Windows runtime is unavailable")?;
+                            let selected = runtime.executable();
                             executor = Some(Box::new(
-                                lib.bind_application_runtime(&profile, &plan, &selected)
+                                lib.bind_application_runtime(&profile, &plan, selected)
                                     .map_err(|e| e.to_string())?,
                             ));
+                        }
+                        if remember_release {
+                            lib.prefer_install_plan(&profile, &plan)
+                                .map_err(|e| e.to_string())?;
                         }
                         run_standard(
                             &mut lib,

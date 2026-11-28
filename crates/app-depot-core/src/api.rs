@@ -263,6 +263,10 @@ impl ApiClient {
         page_size: Option<u64>,
     ) -> Result<(T, Option<String>), ApiError> {
         let url = self.url(segments, cursor, page_size)?;
+        self.read_url(&url)
+    }
+
+    fn read_url<T: DeserializeOwned>(&self, url: &Url) -> Result<(T, Option<String>), ApiError> {
         let mut request = self
             .agent
             .get(url.as_str())
@@ -506,6 +510,30 @@ impl ApiClient {
         Ok(releases)
     }
 
+    /// Published history in Server publication order, newest first.
+    pub fn release_history(
+        &self,
+        app_id: &str,
+        platform: Option<&str>,
+        page_size: u64,
+    ) -> Result<Vec<Release>, ApiError> {
+        let mut filters = vec![("order", "published")];
+        if let Some(target) = platform {
+            filters.push(("platform", target));
+        }
+        let rows: Vec<Release> =
+            self.filtered_pages(&["apps", app_id, "releases"], page_size, &filters)?;
+        if rows
+            .iter()
+            .any(|r| r.app_id != app_id || platform.is_some_and(|p| r.build_platform() != Some(p)))
+        {
+            return Err(ApiError::Protocol(
+                "Release history identity mismatch".into(),
+            ));
+        }
+        Ok(rows)
+    }
+
     pub fn release(&self, id: &str) -> Result<Release, ApiError> {
         let release: Release = self.get_json(&["releases", id], None, None)?;
         if release.id != id {
@@ -665,6 +693,15 @@ impl ApiClient {
         segments: &[&str],
         page_size: u64,
     ) -> Result<Vec<T>, ApiError> {
+        self.filtered_pages(segments, page_size, &[])
+    }
+
+    fn filtered_pages<T: DeserializeOwned>(
+        &self,
+        segments: &[&str],
+        page_size: u64,
+        filters: &[(&str, &str)],
+    ) -> Result<Vec<T>, ApiError> {
         if !(1..=1000).contains(&page_size) {
             return Err(ApiError::Config("page size outside protocol range".into()));
         }
@@ -672,7 +709,9 @@ impl ApiClient {
         let mut cursor: Option<String> = None;
         let mut seen = HashSet::new();
         for _ in 0..MAX_PAGES {
-            let page: Page<T> = self.get_json(segments, cursor.as_deref(), Some(page_size))?;
+            let mut url = self.url(segments, cursor.as_deref(), Some(page_size))?;
+            url.query_pairs_mut().extend_pairs(filters.iter().copied());
+            let (page, _): (Page<T>, _) = self.read_url(&url)?;
             if page.items.len() > page_size as usize || items.len() + page.items.len() > MAX_ITEMS {
                 return Err(ApiError::Protocol(
                     "collection exceeds advertised page size or client limit".into(),

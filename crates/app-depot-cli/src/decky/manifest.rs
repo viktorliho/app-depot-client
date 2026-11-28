@@ -4,7 +4,6 @@ use app_depot_core::{
     compatibility,
     installation::{self, Plan, ResolveRequest},
 };
-use std::path::Path;
 
 fn invalid(message: &str) -> CliError {
     LibraryError::Invalid(message.into()).into()
@@ -52,52 +51,85 @@ pub(super) fn first_play(
     profile: &ServerProfileId,
     app: &str,
     name: &str,
-    choices: &[LaunchCandidate],
+    choices: &mut Vec<LaunchCandidate>,
     session: &Session,
 ) -> Result<Option<LaunchCandidate>, CliError> {
+    let selected = lib
+        .selected_runtime(
+            profile,
+            app,
+            default_runtime(lib)?.as_deref(),
+            &compatibility::discover(),
+        )?
+        .map(|r| r.executable().to_owned());
+    let builds = lib.application_builds(profile, app, selected.is_some())?;
+    let installed = builds.iter().any(|b| b.installed);
     let mut releases = Vec::new();
-    for row in lib.cached_releases(profile, app)? {
-        if row.stale || choices.iter().any(|c| c.release_id == row.value.id) {
+    let mut reasons = Vec::new();
+    for build in builds {
+        if installed && !build.installed {
             continue;
         }
-        let Some(snapshot) = lib.cached_snapshot(profile, &row.value.id)? else {
+        let direction = match build.direction {
+            Ok(d) => d,
+            Err(e) => {
+                reasons.push(format!(
+                    "{}: {e}",
+                    build.release.build_platform().unwrap_or("Unscoped")
+                ));
+                continue;
+            }
+        };
+        let Some(snapshot) = build.snapshot else {
             continue;
         };
-        let doc = snapshot.value.release;
-        if !doc
-            .app_depot()
-            .and_then(|v| v["platforms"].as_array())
-            .is_some_and(|a| a.iter().any(|p| p == "windows/x86_64"))
-        {
-            continue;
-        }
-        if let Some(manifest) = installation::manifest(&doc)?
-            && !manifest.recipe_payload
-            && manifest.launch.is_some()
-        {
-            releases.push((row.value, doc.revision_id, manifest));
+        let doc = snapshot.release;
+        let manifest = installation::manifest(&doc)?;
+        let playable = manifest.as_ref().map_or_else(
+            || choices.iter().any(|c| c.release_id == build.release.id),
+            |m| m.launch.is_some(),
+        );
+        if playable {
+            releases.push((build.release, doc.revision_id, manifest, direction));
         }
     }
     if releases.is_empty() {
-        return Ok(None);
+        return Err(invalid(&format!(
+            "No compatible playable release. {}",
+            reasons.join("\n")
+        )));
     }
-    let index = if releases.len() == 1 && choices.is_empty() {
-        0
-    } else {
-        let mut options: Vec<_> = releases
-            .iter()
-            .map(|(r, _, _)| r.version.clone().unwrap_or_else(|| r.id.clone()))
-            .collect();
-        if !choices.is_empty() {
-            options.push("Existing launch options".into());
-        }
-        let index = session.choose("Choose a release", "", options)?;
-        if index == releases.len() {
-            return Ok(None);
-        }
-        index
+    let label = |index: usize| {
+        let (release, _, _, direction) = &releases[index];
+        format!(
+            "{} · {}",
+            release.version.as_deref().unwrap_or(&release.id),
+            direction.platform
+        )
     };
-    let (release, revision, manifest) = releases.swap_remove(index);
+    let index = if releases.len() > 1
+        && session.choose(
+            "Installation build",
+            &label(0),
+            vec![
+                "Use recommended build".into(),
+                "Other compatible builds".into(),
+            ],
+        )? == 1
+    {
+        session.choose(
+            "Choose a build",
+            "",
+            (0..releases.len()).map(label).collect(),
+        )?
+    } else {
+        0
+    };
+    let (release, revision, manifest, direction) = releases.swap_remove(index);
+    let Some(manifest) = manifest else {
+        choices.retain(|c| c.release_id == release.id);
+        return Ok(None);
+    };
     let pending = lib
         .release_installation(profile, &release.id)?
         .and_then(|s| {
@@ -121,7 +153,7 @@ pub(super) fn first_play(
             &api,
             &release.id,
             &ResolveRequest {
-                platform: "windows/x86_64".into(),
+                platform: direction.platform.into(),
                 revision_id: Some(revision),
                 selections,
             },
@@ -130,17 +162,13 @@ pub(super) fn first_play(
     let plan: Plan = serde_json::from_value(saved.plan).map_err(LibraryError::Json)?;
     if plan.recipe.is_some()
         || plan.app_id != app
-        || plan.platform != "windows/x86_64"
+        || plan.platform != direction.platform
+        || plan.release_id != release.id
         || plan.launch.is_none()
     {
         return Err(invalid("The reviewed plan cannot launch this application"));
     }
-    let selected = lib
-        .application_runtime(profile, app)
-        .ok()
-        .map(|r| r.runtime.executable().to_owned())
-        .or(default_runtime(lib)?)
-        .ok_or_else(|| invalid("Select a Windows runtime in Decky Settings first"))?;
+    let selected = selected.filter(|_| direction.rank == 2);
     let prerequisites = plan.prerequisites.unwrap_or_default();
     let mut consent = Vec::new();
     let mut sources: Vec<_> = plan
@@ -152,11 +180,12 @@ pub(super) fn first_play(
     let mut components = Vec::new();
     for p in &prerequisites {
         if !p.optional
-            || session.choose(
-                &p.name,
-                "Optional component",
-                vec!["Skip".into(), "Include".into()],
-            )? == 1
+            || selected.is_some()
+                && session.choose(
+                    &p.name,
+                    "Optional component",
+                    vec!["Skip".into(), "Include".into()],
+                )? == 1
         {
             consent.push(p.id.clone());
             sources.push(&p.file.artifact_id);
@@ -164,9 +193,13 @@ pub(super) fn first_play(
         }
     }
     let mut review = format!(
-        "{}\nRuntime: {}\nComponents: {}",
+        "{} · {}\n{}\nRuntime: {}\nComponents: {}",
+        release.version.as_deref().unwrap_or(&release.id),
+        direction.platform,
         download_summary(lib, profile, &sources)?,
-        selected.display(),
+        selected
+            .as_ref()
+            .map_or_else(|| "Native".into(), |p| p.display().to_string()),
         if components.is_empty() {
             "None".into()
         } else {
@@ -184,7 +217,12 @@ pub(super) fn first_play(
     session.choose(&format!("Install {name}"), &review, vec![action.into()])?;
     session.check()?;
     session.activity.lock().unwrap().release = Some(release.id.clone());
-    let mut runtime = lib.bind_application_runtime(profile, &saved.id, Path::new(&selected))?;
+    if index != 0 {
+        lib.prefer_install_plan(profile, &saved.id)?;
+    }
+    let mut runtime = selected
+        .map(|p| lib.bind_application_runtime(profile, &saved.id, &p))
+        .transpose()?;
     let mut progress = |phase: &str| session.phase(phase);
     let retry = pending.is_some();
     let generation = if let Some(g) = pending.filter(|g| g.state == "PrerequisitesPending") {
@@ -204,7 +242,7 @@ pub(super) fn first_play(
             PrerequisiteExecutor, PrerequisiteOutcome, PrerequisiteRequest,
         };
         struct Cancellable<'a> {
-            runtime: &'a mut compatibility::ApplicationRuntime,
+            runtime: Option<&'a mut compatibility::ApplicationRuntime>,
             session: &'a Session,
         }
         impl PrerequisiteExecutor for Cancellable<'_> {
@@ -212,7 +250,14 @@ pub(super) fn first_play(
                 if self.session.check().is_err() {
                     PrerequisiteOutcome::Cancelled
                 } else {
-                    self.runtime.execute(request)
+                    self.runtime.as_mut().map_or_else(
+                        || {
+                            PrerequisiteOutcome::Failed(
+                                "Native Linux prerequisite execution is unavailable".into(),
+                            )
+                        },
+                        |runtime| runtime.execute(request),
+                    )
                 }
             }
         }
@@ -222,7 +267,7 @@ pub(super) fn first_play(
             &round,
             Some(&api),
             &mut Cancellable {
-                runtime: &mut runtime,
+                runtime: runtime.as_mut(),
                 session,
             },
             &mut progress,

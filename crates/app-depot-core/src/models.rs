@@ -106,6 +106,12 @@ pub struct Release {
     pub unknown: BTreeMap<String, Value>,
 }
 
+impl Release {
+    pub fn build_platform(&self) -> Option<&str> {
+        self.unknown.get("buildPlatform").and_then(Value::as_str)
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Association {

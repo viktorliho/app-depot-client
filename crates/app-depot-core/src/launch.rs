@@ -39,14 +39,7 @@ fn issue(candidate: &mut LaunchCandidate, status: &str, reason: &str) {
     candidate.status = status.into();
     candidate.reason = reason.into();
 }
-const PLATFORMS: [&str; 6] = [
-    "linux/x86_64",
-    "linux/aarch64",
-    "windows/x86_64",
-    "windows/aarch64",
-    "macos/x86_64",
-    "macos/aarch64",
-];
+use crate::selection::PLATFORMS;
 fn valid_platforms(value: &Value) -> Option<Vec<&str>> {
     let list = value.as_array()?;
     if list.len() > 32 {
@@ -64,7 +57,7 @@ fn valid_platforms(value: &Value) -> Option<Vec<&str>> {
         })
         .collect()
 }
-fn path_valid(path: &str) -> bool {
+pub(crate) fn path_valid(path: &str) -> bool {
     !path.is_empty()
         && !path.starts_with('/')
         && !path.contains(['\\', '\0'])
@@ -78,14 +71,41 @@ fn path_valid(path: &str) -> bool {
 }
 /// Supported native installation and launch platform token for this client.
 pub fn host() -> Option<&'static str> {
-    match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("linux", "x86_64") => Some("linux/x86_64"),
-        ("linux", "aarch64") => Some("linux/aarch64"),
-        ("windows", "x86_64") => Some("windows/x86_64"),
+    static HOST: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
+    *HOST.get_or_init(detect_host)
+}
+#[cfg(target_os = "linux")]
+fn detect_host() -> Option<&'static str> {
+    let mut info = std::mem::MaybeUninit::<libc::utsname>::uninit();
+    // uname initializes the complete structure on success and NUL-terminates machine.
+    let info = unsafe {
+        if libc::uname(info.as_mut_ptr()) != 0 {
+            return None;
+        }
+        info.assume_init()
+    };
+    match unsafe { std::ffi::CStr::from_ptr(info.machine.as_ptr()) }.to_bytes() {
+        b"x86_64" => Some("linux/x86_64"),
+        b"aarch64" => Some("linux/aarch64"),
         _ => None,
     }
 }
-fn arguments(value: Option<&Value>) -> Option<Vec<String>> {
+#[cfg(windows)]
+fn detect_host() -> Option<&'static str> {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, IsWow64Process2};
+    let mut process = 0;
+    let mut native = 0;
+    // IsWow64Process2 reports the native machine even for a translated process.
+    let success = unsafe { IsWow64Process2(GetCurrentProcess(), &mut process, &mut native) };
+    (success != 0
+        && native == windows_sys::Win32::System::SystemInformation::IMAGE_FILE_MACHINE_AMD64)
+        .then_some("windows/x86_64")
+}
+#[cfg(not(any(windows, target_os = "linux")))]
+fn detect_host() -> Option<&'static str> {
+    None
+}
+pub(crate) fn arguments(value: Option<&Value>) -> Option<Vec<String>> {
     let Some(value) = value else {
         return Some(Vec::new());
     };
@@ -148,6 +168,7 @@ impl Library {
             .release
             .app_depot()
             .and_then(|v| v.get("platforms"));
+        let scope:Option<String>=self.conn.query_row("SELECT json_extract(metadata_json,'$.buildPlatform') FROM releases WHERE profile_id=?1 AND id=?2",rusqlite::params![profile.0,release],|r|r.get(0))?;
         let associations = self.cached_associations(profile, release)?;
         let mut out = Vec::new();
         for association in associations {
@@ -272,7 +293,8 @@ impl Library {
                 let effective: Vec<_> = PLATFORMS
                     .iter()
                     .filter(|p| {
-                        entry_platforms.contains(p)
+                        scope.as_deref().is_none_or(|s| s == **p)
+                            && entry_platforms.contains(p)
                             && release_list
                                 .as_ref()
                                 .is_none_or(|v| v.is_empty() || v.contains(p))
@@ -287,7 +309,10 @@ impl Library {
                     out.push(c);
                     continue;
                 }
-                if !host().is_some_and(|h| effective.contains(&&h)) {
+                if !effective
+                    .iter()
+                    .any(|p| crate::selection::Host::detect().native_rank(p).is_some())
+                {
                     issue(
                         &mut c,
                         "UnsupportedPlatform",

@@ -65,3 +65,11 @@ pending generations, live source-download progress and persisted prerequisite
 results, with explicit recovery, Play, Verify, Uninstall and Reinstall actions.
 Without a native prerequisite adapter, preparation remains pending when
 required installers cannot run; no execution result is fabricated.
+
+## Platform selection
+
+Desktop and the SteamOS First Play wrapper select releases under the logical App ID. Catalog synchronization records the Server's publication order. Clients can inspect the same local ranking with `app-depot --profile ID cached-builds APP_ID`, or request one platform's history with `app-depot --server URL releases APP_ID PLATFORM`. An unfiltered synchronization includes unscoped releases. Channel references still identify exact releases. The client does not invent a default channel or compare display versions.
+
+A scoped release must match its build platform, the release declaration and the applicable installation and launch declarations. A legacy release can qualify from those declarations alone. Native OS and CPU take priority, followed by confirmed secondary execution (Windows x86 on x64 with WOW64, or Linux x86 on x86-64 with a working system i386 loader), then a Windows x64 Standard plan on Linux x86-64 with an available external Wine or Proton runtime. SteamOS uses Linux capabilities. Linux x86 and ppc64le, macOS and unknown targets can remain in history even on devices without supported execution. The runtime and the Linux kernel or native Windows machine identify local capabilities independently of the Server's build label.
+
+The existing generation and its saved plan identify the installed release, platform, entry point and declaration revision. Synchronize an older library to populate publication order. Sync does not migrate game files or prefixes. A reviewed alternative installation can retain an exact release choice. A successfully activated Standard installation remembers its platform. Same-platform updates prepare a separate generation and switch the active release after activation. Existing payloads from superseded releases retain their ownership records until removed. A different platform requires removal of the installed variant and a new installation confirmation. The application runtime binding takes precedence over the device default.

@@ -35,12 +35,12 @@ struct Options {
 
 fn usage() -> &'static str {
     "usage: app-depot [--server URL | --profile ID] [--json] [--allow-insecure-http] <command> [id]\n\
-     read: capabilities | apps | app ID | releases APP_ID | release ID | artifacts RELEASE_ID | declarations RELEASE_ID\n\
+     read: capabilities | apps | app ID | releases APP_ID [PLATFORM] | release ID | artifacts RELEASE_ID | declarations RELEASE_ID\n\
      plans: --profile ID plan manifest RELEASE | list | inspect ID | resolve RELEASE PLATFORM REVISION|current SELECTIONS_JSON\n\
      install (Linux/Windows): --profile ID install PLAN_ID | install status RELEASE_ID | install verify RELEASE_ID | install uninstall RELEASE_ID --confirm | install requirements PLAN_ID | install progress GENERATION_ID | install confirm|retry GENERATION_ID FINGERPRINT SELECTED_IDS_JSON --confirm | install process GENERATION_ID CONSENT_ID --confirm\n\
      local: profile add NAME URL | profile list [--all] | profile rename ID NAME | profile move ID URL | profile remove ID --confirm\n\
      credentials: profile token-set ID --token-stdin | profile token-remove ID\n\
-     sync/offline: --profile ID sync | cached-apps | cached-releases APP_ID | cached-declarations RELEASE_ID\n\
+     sync/offline: --profile ID sync | cached-apps | cached-releases APP_ID | cached-builds APP_ID | cached-declarations RELEASE_ID\n\
      download: --profile ID download start RELEASE_ID ASSOCIATION_ID [--pause-after-bytes N] | enqueue RELEASE_ID ASSOCIATION_ID | jobs | files | trees | tree-files JOB_ID | move-top JOB_ID | pause JOB_ID | resume JOB_ID | retry JOB_ID | cancel JOB_ID\n\
      launch: --profile ID launch list RELEASE_ID | launch play RELEASE_ID ASSOCIATION_ID ENTRY_POINT_ID\n\
      prototype: --profile ID first-play APP_ID RELEASE_ID ASSOCIATION_ID ENTRY_POINT_ID\n\
@@ -450,6 +450,24 @@ fn run_cached(options: &Options, profile_id: &ServerProfileId) -> Result<(), Cli
                     );
                 }
             }
+        }
+        ("cached-builds", 2) => {
+            #[cfg(target_os = "linux")]
+            let runtime = library.selected_runtime(
+                profile_id,
+                &args[1],
+                None,
+                &app_depot_core::compatibility::discover(),
+            )?;
+            #[cfg(target_os = "linux")]
+            let mode = runtime.as_ref().map(|r| match r {
+                app_depot_core::compatibility::Runtime::Proton { .. } => "Proton",
+                app_depot_core::compatibility::Runtime::Wine(_) => "Wine",
+            });
+            #[cfg(not(target_os = "linux"))]
+            let mode: Option<&str> = None;
+            let builds = library.application_builds(profile_id, &args[1], mode.is_some())?;
+            print_json(&builds.iter().map(|b| serde_json::json!({"releaseId":b.release.id,"version":b.release.version,"buildPlatform":b.release.build_platform(),"installed":b.installed,"update":b.update,"platform":b.direction.ok().map(|d|d.platform),"execution":b.direction.ok().and_then(|d|if d.rank==2{mode}else{Some("Native")}),"reason":b.direction.err()})).collect::<Vec<_>>())?;
         }
         ("cached-releases", 2) => {
             let rows = library.cached_releases(profile_id, &args[1])?;
@@ -1373,6 +1391,7 @@ fn run() -> Result<(), CliError> {
     let command = options.positional[0].as_str();
     let needed = match command {
         "capabilities" | "apps" => 1,
+        "releases" if options.positional.len() == 3 => 3,
         "app" | "releases" | "release" | "artifacts" | "declarations" => 2,
         _ => return Err(ApiError::Config(usage().into()).into()),
     };
@@ -1434,7 +1453,11 @@ fn run() -> Result<(), CliError> {
             }
         }
         "releases" => {
-            let releases = client.list_releases(id, page_size)?;
+            let releases = if let Some(platform) = options.positional.get(2) {
+                client.release_history(id, Some(platform), page_size)?
+            } else {
+                client.list_releases(id, page_size)?
+            };
             if options.json {
                 print_json(&releases)
             } else {

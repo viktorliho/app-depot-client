@@ -129,7 +129,7 @@ fn distinct<T: Eq + std::hash::Hash>(v: &[T]) -> bool {
     v.iter().collect::<HashSet<_>>().len() == v.len()
 }
 fn platforms(v: &[String]) -> bool {
-    v.len() <= 6 && distinct(v) && v.iter().all(|p| platform(p))
+    v.len() <= 32 && distinct(v) && v.iter().all(|p| label(p, 80))
 }
 fn language(s: &str) -> bool {
     s.len() <= 80
@@ -356,15 +356,7 @@ fn args_valid(a: &[String]) -> bool {
             .all(|s| s.len() <= 4096 && !s.chars().any(char::is_control))
 }
 fn platform(s: &str) -> bool {
-    matches!(
-        s,
-        "windows/x86_64"
-            | "windows/aarch64"
-            | "linux/x86_64"
-            | "linux/aarch64"
-            | "macos/x86_64"
-            | "macos/aarch64"
-    )
+    crate::selection::PLATFORMS.contains(&s)
 }
 impl Plan {
     pub fn parse(
@@ -561,7 +553,14 @@ impl Library {
         let page = caps.limits.max_page_size;
         let raw = client.resolve_installation(release, request)?;
         let plan = Plan::parse(&raw, release, request)?;
-        if client.release(release)?.app_id != plan.app_id {
+        let identity = client.release(release)?;
+        if identity
+            .build_platform()
+            .is_some_and(|p| p != plan.platform)
+        {
+            return Err(invalid("plan differs from Release build platform"));
+        }
+        if identity.app_id != plan.app_id {
             return Err(invalid("plan App mismatch"));
         }
         let doc = client.release_declaration_revision(release, &plan.revision_id)?;

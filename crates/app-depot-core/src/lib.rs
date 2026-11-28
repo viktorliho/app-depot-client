@@ -80,3 +80,5 @@ mod tests {
 
 #[cfg(target_os = "linux")]
 pub mod compatibility;
+
+pub mod selection;

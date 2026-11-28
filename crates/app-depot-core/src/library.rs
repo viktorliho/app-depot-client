@@ -447,6 +447,7 @@ impl Library {
         if version < 8 {
             conn.execute_batch(MIGRATE_V8)?;
         }
+        conn.execute_batch("CREATE TABLE IF NOT EXISTS release_history_order(profile_id TEXT NOT NULL, release_id TEXT NOT NULL, position INTEGER NOT NULL, PRIMARY KEY(profile_id,release_id), FOREIGN KEY(profile_id,release_id) REFERENCES releases(profile_id,id) ON DELETE CASCADE)")?;
         #[cfg(windows)]
         conn.execute_batch(crate::windows_install::REMOVAL_SCHEMA)?;
         let stored: Option<String> = conn
@@ -750,7 +751,7 @@ impl Library {
                 "",
             ),
             ("releases", Some(parent)) => (
-                "SELECT metadata_json,last_seen FROM releases WHERE profile_id=?1 AND app_id=?2 ORDER BY id",
+                "SELECT metadata_json,last_seen FROM releases r WHERE profile_id=?1 AND app_id=?2 ORDER BY (SELECT position FROM release_history_order h WHERE h.profile_id=r.profile_id AND h.release_id=r.id) ASC NULLS LAST,id",
                 parent,
             ),
             ("associations", Some(parent)) => (
@@ -820,8 +821,9 @@ impl Library {
         for app in &fetched.apps {
             tx.execute("INSERT INTO apps(profile_id,id,metadata_json,last_seen) VALUES (?1,?2,?3,?4) ON CONFLICT(profile_id,id) DO UPDATE SET metadata_json=excluded.metadata_json,last_seen=excluded.last_seen", params![id.0,app.id,serde_json::to_string(app)?,time])?;
         }
-        for release in &fetched.releases {
+        for (position, release) in fetched.releases.iter().enumerate() {
             tx.execute("INSERT INTO releases(profile_id,id,app_id,metadata_json,last_seen) VALUES (?1,?2,?3,?4,?5) ON CONFLICT(profile_id,id) DO UPDATE SET app_id=excluded.app_id,metadata_json=excluded.metadata_json,last_seen=excluded.last_seen", params![id.0,release.id,release.app_id,serde_json::to_string(release)?,time])?;
+            tx.execute("INSERT OR REPLACE INTO release_history_order(profile_id,release_id,position) VALUES (?1,?2,?3)",params![id.0,release.id,position as i64])?;
         }
         for item in &fetched.artifacts {
             tx.execute("INSERT INTO artifacts(profile_id,id,metadata_json,last_seen) VALUES (?1,?2,?3,?4) ON CONFLICT(profile_id,id) DO UPDATE SET metadata_json=excluded.metadata_json,last_seen=excluded.last_seen", params![id.0,item.id,serde_json::to_string(item)?,time])?;
@@ -874,7 +876,7 @@ fn fetch_catalog(client: &ApiClient) -> Result<FetchedCatalog, LibraryError> {
     let mut snapshots = Vec::new();
     let mut seen_artifacts = HashSet::new();
     for app in &apps {
-        for release in client.list_releases(&app.id, page_size)? {
+        for release in client.release_history(&app.id, None, page_size)? {
             let associated = client.associated_artifacts(&release.id, page_size)?;
             let (snapshot, etag) = client.declarations_with_etag(&release.id)?;
             let association_ids: HashSet<_> = associated
