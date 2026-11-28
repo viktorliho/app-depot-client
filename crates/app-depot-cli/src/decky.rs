@@ -170,6 +170,35 @@ fn candidates(
     Ok(choices)
 }
 
+fn public_shortcut_name(
+    library: &Library,
+    profile: &ServerProfileId,
+    app: &str,
+    offline_play: bool,
+) -> Result<Option<String>, CliError> {
+    let remote = profile_client(library, profile).and_then(|api| Ok(api.app(app)?));
+    match remote {
+        Ok(row) => Ok(
+            (row.id == app && row.visibility == "Public" && row.state == "Published")
+                .then_some(row.name),
+        ),
+        Err(CliError::Api(ApiError::Transport(_))) if offline_play => Ok(library
+            .cached_apps(profile)?
+            .into_iter()
+            .find(|r| {
+                r.value.id == app
+                    && !r.stale
+                    && r.value.visibility == "Public"
+                    && r.value.state == "Published"
+            })
+            .map(|r| r.value.name)),
+        Err(CliError::Api(ApiError::Authorization(_) | ApiError::Http { status: 404, .. })) => {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 fn catalog(library: &Library, profile: &ServerProfileId) -> Result<Value, CliError> {
     let installs = library.installations(Some(profile))?;
     let mut downloaded_releases = std::collections::HashSet::new();
@@ -465,6 +494,11 @@ pub(super) fn run_decky(options: &Options) -> Result<(), CliError> {
         }
         [_, action, id, app, role, state, known] if action == "artwork" => {
             let client = profile_client(&library, &ServerProfileId(id.clone()))?;
+            let current = client.app(app)?;
+            if current.id != *app || current.visibility != "Public" || current.state != "Published"
+            {
+                return Err(CliError::Decky("shortcut_access_unavailable"));
+            }
             print_json(&artwork(&client, app, role, state == "color", known)?)?;
         }
         [_, action, id, app] if action == "audit-binding" => {
@@ -472,13 +506,7 @@ pub(super) fn run_decky(options: &Options) -> Result<(), CliError> {
         }
         [_, action, id, app] if action == "shortcut-name" => {
             let profile = ServerProfileId(id.clone());
-            let allowed = library.cached_apps(&profile)?.into_iter().find(|row| {
-                row.value.id == *app
-                    && !row.stale
-                    && row.value.visibility == "Public"
-                    && row.value.state == "Published"
-            });
-            print_json(&allowed.map(|row| row.value.name))?;
+            print_json(&public_shortcut_name(&library, &profile, app, false)?)?;
         }
         [_, action, id] if action == "private-library" => {
             let profile = library.profile(&ServerProfileId(id.clone()))?;
@@ -535,7 +563,13 @@ pub(super) fn run_decky(options: &Options) -> Result<(), CliError> {
                 return Err(CliError::Decky("shortcut_access_unavailable"));
             }
             library.sync(&profile.id, &client)?;
-            return play(options, library, id, app, Some(authorized.name));
+            return play(
+                options,
+                library,
+                id,
+                app,
+                Some((authorized.name, user.clone())),
+            );
         }
         [_, action, id, app] if action == "play" => return play(options, library, id, app, None),
         _ => return Err(ApiError::Config("Invalid Decky operation".into()).into()),
@@ -617,7 +651,7 @@ fn play(
     mut library: Library,
     id: &str,
     app: &str,
-    private_name: Option<String>,
+    private: Option<(String, String)>,
 ) -> Result<(), CliError> {
     let profile = ServerProfileId(id.into());
     let stop = Arc::new(AtomicBool::new(false));
@@ -625,20 +659,13 @@ fn play(
         signal_hook::flag::register(signal, stop.clone()).map_err(LibraryError::Io)?;
     }
     let path = selection_path(options, id, app)?;
-    let name = match private_name {
-        Some(name) => name,
-        None => {
-            library
-                .cached_apps(&profile)?
-                .into_iter()
-                .find(|row| row.value.id == app)
-                .filter(|row| {
-                    !row.stale && row.value.visibility == "Public" && row.value.state == "Published"
-                })
-                .ok_or(CliError::Decky("shortcut_access_unavailable"))?
-                .value
-                .name
-        }
+    let private_owner = private
+        .as_ref()
+        .map(|(_, owner)| (app.to_owned(), owner.clone()));
+    let name = match private {
+        Some((name, _)) => name,
+        None => public_shortcut_name(&library, &profile, app, true)?
+            .ok_or(CliError::Decky("shortcut_access_unavailable"))?,
     };
     let choices = candidates(&library, &profile, app)?;
     let saved = fs::read(&path)
@@ -737,7 +764,7 @@ fn play(
             session.phase("Preparing installation");
             library.reconcile_file_jobs()?;
             library.reconcile_tree_jobs()?;
-            if let Some(job) = library.jobs(Some(&profile))?.into_iter().find(|j| {
+            if let Some(job) = library.visible_jobs(&profile)?.into_iter().find(|j| {
                 j.association_id == choice.association_id
                     && j.artifact_id == choice.artifact_id
                     && matches!(j.state.as_str(), "Paused" | "Failed")
@@ -762,7 +789,26 @@ fn play(
         Ok(choice.clone())
     })?;
     if let Some(choice) = choice {
-        supervise(&mut open_library(options)?, &choice, &stop)?;
+        let mut current = open_library(options)?;
+        if let Some((app_id, owner)) = private_owner {
+            let profile = current.profile(&choice.profile_id)?;
+            if profile.account_id.as_ref() != Some(&owner) {
+                return Err(CliError::Decky("authentication_required"));
+            }
+            let api = profile_client(&current, &profile.id)?;
+            api.verify_owner(
+                profile
+                    .server_id()?
+                    .ok_or(CliError::Decky("authentication_required"))?,
+                owner
+                    .parse()
+                    .map_err(|_| CliError::Decky("authentication_required"))?,
+            )?;
+            if api.app(&app_id)?.visibility != "Private" {
+                return Err(CliError::Decky("shortcut_access_unavailable"));
+            }
+        }
+        supervise(&mut current, &choice, &stop)?;
     }
     Ok(())
 }
@@ -772,7 +818,7 @@ fn download_summary(
     profile: &ServerProfileId,
     artifacts: &[&str],
 ) -> Result<String, CliError> {
-    let jobs = lib.jobs(Some(profile))?;
+    let jobs = lib.visible_jobs(profile)?;
     let mut bytes = 0u64;
     let unique = artifacts
         .iter()

@@ -269,8 +269,9 @@ def verify_decky(args, root, origin, token, app, server, opener, server_origin):
 
     asyncio.run(check_after_reload())
     set_with_etag(opener, server_origin, token, f"/apps/{app}", {"visibility": "Private"})
-    subprocess.run([args.client, "decky", "sync", profile], env=env, check=True, capture_output=True)
+    # A privacy change takes effect online even before the next catalog sync.
     assert subprocess.run(command, env=env, capture_output=True).returncode != 0
+    assert json.loads(subprocess.run([args.client,"decky","shortcut-name",profile,app],env=env,check=True,capture_output=True).stdout) is None
     me = request(opener, server_origin, "GET", "/me", headers={"Authorization": f"Bearer {token}"})
     private_command = [args.client, "decky", "private-play", profile, me["userId"], app]
     private_run = subprocess.run(private_command, env=env, check=True, capture_output=True, text=True, timeout=20)

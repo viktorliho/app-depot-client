@@ -160,6 +160,27 @@ def run(server_bin, client_bin, root):
         assert sync()==[]
         assert sign("alice")==alice_id
         assert any(row["hidden"] for row in sync())
+        # Revoke an already-authorized response while its bytes are in flight.
+        # A complete response still needs a current owner before CAS publication.
+        proxy.started.clear()
+        proxy.release.clear()
+        with subprocess.Popen([client_bin, "--library-data", str(root / "client"), *dl,
+                               "resume", paused["id"]], env=env, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, text=True) as transfer:
+            try:
+                assert proxy.started.wait(15)
+                server_id = api("GET", "/capabilities")["serverId"]
+                current = cli("--profile", profile, "account", "whoami", server_id)
+                assert current["userId"] == alice_id
+                api("DELETE", "/me/sessions/" + current["session"]["id"], token=alice)
+            finally:
+                proxy.release.set()
+            transfer.communicate(timeout=20)
+            assert transfer.returncode != 0
+        assert sign("alice") == alice_id
+        sync()
+        job = next(j for j in cli(*dl, "jobs") if j["id"] == paused["id"])
+        assert job["state"] == "Paused" and job["progress"] >= paused["progress"]
         recovered=cli(*dl,"resume",paused["id"])
         assert recovered["state"]=="Completed" and recovered["id"]==paused["id"]
         assert cli("decky","logout",profile)["revoked"]
