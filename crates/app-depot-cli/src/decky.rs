@@ -508,6 +508,13 @@ pub(super) fn run_decky(options: &Options) -> Result<(), CliError> {
             let profile = ServerProfileId(id.clone());
             print_json(&public_shortcut_name(&library, &profile, app, false)?)?;
         }
+        [_, cmd, id, user, app] if cmd == "cloud-panel" => {
+            let profile = ServerProfileId(id.clone());
+            let api = profile_client(&library, &profile)?;
+            let action = serde_json::from_reader(std::io::stdin().take(16385))
+                .map_err(|_| CliError::Decky("invalid_cloud_action"))?;
+            print_json(&library.cloud_panel(&profile, &api, user, app, action)?)?;
+        }
         [_, action, id] if action == "private-library" => {
             let profile = library.profile(&ServerProfileId(id.clone()))?;
             let expected = profile
@@ -615,6 +622,7 @@ fn supervise(
     if stop.load(Ordering::Relaxed) {
         return Ok(());
     }
+    let cloud = library.cloud_before_play(&choice.profile_id, &choice.release_id)?;
     let mut child = library.play_declared(
         &choice.profile_id,
         &choice.release_id,
@@ -625,6 +633,11 @@ fn supervise(
     let mut termination = None;
     loop {
         if let Some(status) = child.try_wait().map_err(LibraryError::Io)? {
+            if status.success()
+                && let Some(play) = cloud
+            {
+                library.cloud_after_exit(play)?;
+            }
             return if status.success() {
                 Ok(())
             } else {

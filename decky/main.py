@@ -190,7 +190,7 @@ class Plugin:
             case ("decky", "shortcut-name" | "audit-binding", profile, app):
                 identity(profile)
                 identity(app)
-            case ("decky", "private-play", profile, user, app) | ("decky", "preference", profile, user, app, "true" | "false", "true" | "false"):
+            case ("decky", "private-play" | "cloud-panel", profile, user, app) | ("decky", "preference", profile, user, app, "true" | "false", "true" | "false"):
                 identity(profile)
                 identity(user)
                 identity(app)
@@ -270,7 +270,7 @@ class Plugin:
             "set_runtime": self.set_runtime, "status": self.status, "discover": self.discover, "test": self.test,
             "pair_start": self.pair_start, "pair_status": self.pair_status, "pair_cancel": self.pair_cancel,
             "password_login": self.password_login, "logout": self.logout,
-            "preference": self.preference, "private_library": self.private_library, "private_play": self.private_play,
+            "cloud_panel": self.cloud_panel, "preference": self.preference, "private_library": self.private_library, "private_play": self.private_play,
             "configure": self.configure, "catalog": self.catalog, "artwork": self.artwork,
             "shortcut": self.shortcut, "acknowledge": self.acknowledge, "binding": self.binding,
             "launch_issue": self.launch_issue, "installed": self.installed, "uninstall": self.uninstall,
@@ -392,6 +392,12 @@ class Plugin:
             raise ValueError("Invalid preference")
         return await self._rust("decky", "preference", identity(profile), identity(user), identity(app),
                                 str(favorite).lower(), str(hidden).lower())
+
+    async def cloud_panel(self, profile, user, app, action):
+        if type(action) is not dict:
+            raise ValueError("Invalid Cloud Saves action")
+        return await self._rust("decky", "cloud-panel", identity(profile), identity(user),
+                                identity(app), token=json.dumps(action))
 
     async def private_library(self, profile):
         return await self._rust("decky", "private-library", identity(profile))

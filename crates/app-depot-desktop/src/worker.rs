@@ -86,6 +86,13 @@ pub struct Snapshot {
 
 #[derive(Clone)]
 pub enum Command {
+    #[cfg(any(target_os = "linux", windows))]
+    Cloud {
+        profile: ServerProfileId,
+        user: String,
+        app: String,
+        action: app_depot_core::user_data::installed::CloudAction,
+    },
     Preference {
         profile: ServerProfileId,
         user: String,
@@ -316,6 +323,13 @@ impl Command {
 }
 
 pub enum Event {
+    #[cfg(any(target_os = "linux", windows))]
+    Cloud(
+        ServerProfileId,
+        String,
+        String,
+        Result<serde_json::Value, String>,
+    ),
     Snapshot(Box<Snapshot>),
     ManifestResolved {
         request: u64,
@@ -561,6 +575,10 @@ impl Worker {
                 } else if candidate.status != "Ready" {
                     return Err(format!("{}: {}", candidate.status, candidate.reason));
                 }
+                #[cfg(any(windows, target_os = "linux"))]
+                let cloud = lib
+                    .cloud_before_play(&profile, &release)
+                    .map_err(|e| e.to_string())?;
                 let mut child = lib
                     .play_declared(
                         &profile,
@@ -572,6 +590,12 @@ impl Worker {
                     .map_err(|e| e.to_string())?;
                 let pid = child.id();
                 if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+                    #[cfg(any(windows, target_os = "linux"))]
+                    if status.success()
+                        && let Some(play) = cloud
+                    {
+                        lib.cloud_after_exit(play).map_err(|e| e.to_string())?;
+                    }
                     announce(
                         "Exited",
                         format!("Process {pid} exited immediately: {status}"),
@@ -580,6 +604,12 @@ impl Worker {
                 }
                 announce("Running", format!("Process {pid} started"));
                 let status = child.wait().map_err(|e| e.to_string())?;
+                #[cfg(any(windows, target_os = "linux"))]
+                if status.success()
+                    && let Some(play) = cloud
+                {
+                    lib.cloud_after_exit(play).map_err(|e| e.to_string())?;
+                }
                 announce("Exited", format!("Process {pid} exited: {status}"));
                 Ok(())
             })();
@@ -1161,6 +1191,20 @@ fn operation(
                     "Profile archived; cached metadata and verified content retained".into(),
                 ),
             );
+        }
+        #[cfg(any(target_os = "linux", windows))]
+        Command::Cloud {
+            profile,
+            user,
+            app,
+            action,
+        } => {
+            let report = (|| {
+                let p = lib.profile(&profile).map_err(|e| e.to_string())?;
+                lib.cloud_panel(&profile, &client(&p, memory)?, &user, &app, action)
+                    .map_err(|e| e.to_string())
+            })();
+            send(tx, ctx, Event::Cloud(profile, user, app, report));
         }
         Command::Preference {
             profile,

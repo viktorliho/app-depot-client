@@ -1396,6 +1396,121 @@ mod tests {
     }
     #[cfg(target_os = "linux")]
     #[test]
+    #[ignore = "requires a disposable loopback Server, device session and isolated HOME"]
+    fn cloud_native_play_across_devices() {
+        use crate::secrets::{NativeSecrets, SecretStore, store_steam_device_token};
+        use crate::user_data::installed::CloudAction;
+        let env = |key: &str| std::env::var(format!("APP_DEPOT_TEST_CLOUD_{key}")).unwrap();
+        let origin = env("ORIGIN");
+        assert_eq!(
+            url::Url::parse(&origin).unwrap().host_str(),
+            Some("127.0.0.1")
+        );
+        let app = env("APP");
+        let release = env("RELEASE");
+        let user = env("USER");
+        let server = env("SERVER");
+        let slot = fs::read(env("SLOT")).unwrap();
+        let send = env("DIRECTION") == "send";
+        let temp = tempfile::tempdir().unwrap();
+        let mut lib = Library::open(LibraryPaths {
+            metadata: temp.path().join("db"),
+            content: temp.path().join("fs"),
+        })
+        .unwrap();
+        let profile = lib
+            .add_profile("isolated fixture", &origin, false)
+            .unwrap()
+            .id;
+        let token = env("SESSION");
+        let secret = store_steam_device_token(&token).unwrap();
+        lib.pin_server(&profile, &server).unwrap();
+        lib.set_credential_ref(&profile, Some(&secret)).unwrap();
+        let api = lib
+            .profile(&profile)
+            .unwrap()
+            .connect(Some(token.clone()), false)
+            .unwrap();
+        lib.sync(&profile, &api).unwrap();
+        let api = lib
+            .profile(&profile)
+            .unwrap()
+            .connect(Some(token), false)
+            .unwrap();
+        let executable = if send { "/bin/cp" } else { "/usr/bin/cmp" };
+        let binary = source(
+            &lib,
+            &profile,
+            &release,
+            &fs::read(executable).unwrap(),
+            false,
+        );
+        let seed = source(&lib, &profile, &release, &slot, false);
+        let plan = json!({"version":1,"appId":app,"releaseId":release,"revisionId":id(),"platform":"linux/x86_64","selections":{},"unresolved":[],"files":{"fixture":binary,"slot.input":seed},"directories":["Save"],"prerequisites":[],"launch":{"method":"NativePortableV1","associationId":binary["associationId"],"entryPointId":"run","revisionId":id(),"path":"fixture","workingDirectory":"","arguments":["slot.input","Save/Save5.usa"]}});
+        let plan_id = save(&lib, &profile, &plan);
+        let installation = lib.install_saved_plan(&profile, &plan_id, None).unwrap();
+        let generation = installation.active_generation.unwrap();
+        let payload = &installation.generations[0].path;
+        fs::write(payload.join("Save/Save.tmp"), b"excluded scratch file").unwrap();
+        let report = lib
+            .cloud_panel(&profile, &api, &user, &app, CloudAction::Inspect)
+            .unwrap();
+        let group = report["groups"][0]["groupId"].as_str().unwrap().to_owned();
+        let scope = report["groups"][0]["scopeDigest"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        lib.cloud_panel(
+            &profile,
+            &api,
+            &user,
+            &app,
+            CloudAction::Enable {
+                group: group.clone(),
+                scope: scope.clone(),
+            },
+        )
+        .unwrap();
+        lib.cloud_panel(
+            &profile,
+            &api,
+            &user,
+            &app,
+            CloudAction::Import { group, scope },
+        )
+        .unwrap();
+        let play = lib.cloud_before_play(&profile, &release).unwrap().unwrap();
+        assert_eq!(payload.join("Save/Save5.usa").exists(), !send);
+        let mut child = lib
+            .play_declared(
+                &profile,
+                &release,
+                binary["associationId"].as_str().unwrap(),
+                "run",
+                &generation,
+            )
+            .unwrap();
+        assert!(child.wait().unwrap().success());
+        lib.cloud_after_exit(play).unwrap();
+        let report = lib
+            .cloud_panel(&profile, &api, &user, &app, CloudAction::Inspect)
+            .unwrap();
+        assert_eq!(report["groups"][0]["history"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            fs::read(payload.join("Save/Save.tmp")).unwrap(),
+            b"excluded scratch file"
+        );
+        if let Some(output) = std::env::var_os("APP_DEPOT_TEST_CLOUD_OUTPUT") {
+            use std::io::Write;
+            let mut out = fs::File::create_new(output).unwrap();
+            out.write_all(&fs::read(payload.join("Save/Save5.usa")).unwrap())
+                .unwrap();
+        }
+        NativeSecrets.delete(&secret).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     #[ignore = "requires installed Proton and its Windows cmd.exe fixture"]
     fn proton_standard_prerequisite_and_play() {
         let launcher = std::path::PathBuf::from(

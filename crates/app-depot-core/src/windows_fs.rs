@@ -306,6 +306,30 @@ fn directory_chain(path: &Path, create: bool) -> io::Result<Vec<File>> {
     Ok(chain)
 }
 
+pub(crate) fn cloud_directory_chain(path: &Path) -> io::Result<Vec<File>> {
+    directory_chain(path, false)
+}
+
+pub(crate) fn cloud_rename(from: &Path, to: &str) -> io::Result<()> {
+    let chain = directory_chain(
+        from.parent()
+            .ok_or_else(|| invalid("Missing cloud parent"))?,
+        false,
+    )?;
+    let file = open_removal_file(
+        chain.last().unwrap(),
+        from.file_name()
+            .ok_or_else(|| invalid("Missing cloud filename"))?,
+    )?;
+    rename_noreplace(&file, None, &name_utf16(OsStr::new(to))?)
+}
+
+pub(crate) fn cloud_file(path: &Path) -> io::Result<File> {
+    let file = regular_file(path, false)?;
+    require_single_link(&file)?;
+    Ok(file)
+}
+
 pub(crate) fn ensure_directory(path: &Path) -> io::Result<()> {
     directory_chain(path, true).map(|_| ())
 }

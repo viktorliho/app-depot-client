@@ -41,6 +41,8 @@ fn usage() -> &'static str {
      local: profile add NAME URL | profile list [--all] | profile rename ID NAME | profile move ID URL | profile remove ID --confirm\n\
      account: account server-id | account whoami SERVER_UUID | account preferences SERVER_UUID USER_UUID | account prefer SERVER_UUID USER_UUID APP_UUID FAVORITE_BOOL HIDDEN_BOOL\n\
      device session: --profile ID account pair | password-login (JSON username and password on stdin) | logout\n\
+     cloud: cloud SERVER_UUID USER_UUID overview | declaration APP RELEASE HOST RUNTIME | head|history APP GROUP FORMAT | revision APP GROUP FORMAT REVISION\n\
+     cloud installs: --profile ID cloud SERVER_UUID USER_UUID installed RELEASE | enable|disable|import|pull|retry RELEASE GROUP SCOPE_DIGEST --confirm | decide RELEASE GROUP SCOPE_DIGEST HEAD SOURCE ACTION KEY --confirm\n\
      credentials: profile token-set ID --token-stdin | profile token-remove ID\n\
      sync/offline: --profile ID sync | cached-apps | cached-releases APP_ID | cached-builds APP_ID | cached-declarations RELEASE_ID\n\
      download: --profile ID download start RELEASE_ID ASSOCIATION_ID [--pause-after-bytes N] | enqueue RELEASE_ID ASSOCIATION_ID | jobs | files | trees | tree-files JOB_ID | move-top JOB_ID | pause JOB_ID | resume JOB_ID | retry JOB_ID | cancel JOB_ID\n\
@@ -920,6 +922,8 @@ fn prepare_selected(library: &mut Library, selected: &LaunchCandidate) -> Result
 
 fn play_selected(library: &mut Library, selected: &LaunchCandidate) -> Result<(), CliError> {
     prepare_selected(library, selected)?;
+    #[cfg(any(windows, target_os = "linux"))]
+    let cloud = library.cloud_before_play(&selected.profile_id, &selected.release_id)?;
     let mut child = library.play_declared(
         &selected.profile_id,
         &selected.release_id,
@@ -929,6 +933,12 @@ fn play_selected(library: &mut Library, selected: &LaunchCandidate) -> Result<()
     )?;
     eprintln!("started process {}", child.id());
     let status = child.wait().map_err(LibraryError::Io)?;
+    #[cfg(any(windows, target_os = "linux"))]
+    if status.success()
+        && let Some(play) = cloud
+    {
+        library.cloud_after_exit(play)?;
+    }
     if status.success() {
         println!("process exited successfully");
         Ok(())
@@ -1537,6 +1547,110 @@ fn run() -> Result<(), CliError> {
             options.allow_insecure_http,
         )?
     };
+    if options.positional[0] == "cloud" {
+        use app_depot_core::api::user_data::{Environment, Stream};
+        let [server, user, rest @ ..] = &options.positional[1..] else {
+            return Err(ApiError::Config("cloud SERVER_UUID USER_UUID COMMAND".into()).into());
+        };
+        let invalid = |_| ApiError::Config("Expected verified account UUIDs".into());
+        let store = client.user_data(
+            server.parse().map_err(invalid)?,
+            user.parse().map_err(invalid)?,
+        )?;
+        #[cfg(any(target_os = "linux", windows))]
+        if let [action, release, arguments @ ..] = rest
+            && matches!(
+                action.as_str(),
+                "installed" | "enable" | "disable" | "import" | "pull" | "decide" | "retry"
+            )
+        {
+            let id = options
+                .profile
+                .as_ref()
+                .ok_or_else(|| ApiError::Config("Select an installed library profile".into()))?;
+            let lib = library
+                .as_mut()
+                .ok_or_else(|| ApiError::Config("Missing profile library".into()))?;
+            let owner = app_depot_core::user_data::state::Owner::current(lib, id)?;
+            if owner.server.to_string() != *server || owner.user.to_string() != *user {
+                return Err(ApiError::Authorization(None).into());
+            }
+            let local = lib.cloud_installation(id, release)?;
+            use app_depot_core::user_data::installed::CloudAction;
+            let operation=match (action.as_str(), arguments) {
+                ("installed",[])=>CloudAction::Inspect,
+                ("enable",[group,scope]) if options.confirm=>CloudAction::Enable{group:group.clone(),scope:scope.clone()},
+                ("disable",[group,scope]) if options.confirm=>CloudAction::Disable{group:group.clone(),scope:scope.clone()},
+                ("import",[group,scope]) if options.confirm=>CloudAction::Import{group:group.clone(),scope:scope.clone()},
+                ("pull",[group,scope]) if options.confirm=>CloudAction::Pull{group:group.clone(),scope:scope.clone()},
+                ("decide",[group,scope,head,source,decision,key]) if options.confirm=>CloudAction::Decide{group:group.clone(),scope:scope.clone(),head:head.clone(),source:source.clone(),decision:decision.clone(),key:key.clone()},
+                _=>return Err(ApiError::Config("Inspect the installed scope first. Supply GROUP SCOPE_DIGEST and --confirm for changes, plus HEAD SOURCE ACTION KEY for a decision.".into()).into()),
+            };
+            print_json(&lib.cloud_panel(id, &client, user, local.app_id(), operation)?)?;
+            return Ok(());
+        }
+        let result = match rest {
+            [cmd] if cmd == "overview" => store.overview()?,
+            [cmd, app, release, host, runtime] if cmd == "declaration" => store.declaration(
+                app,
+                &Environment {
+                    release_id: release.clone(),
+                    host_platform: host.clone(),
+                    runtime: runtime.clone(),
+                },
+            )?,
+            [cmd, app, group, format] if cmd == "resume" => {
+                let id = options.profile.as_ref().ok_or_else(|| {
+                    ApiError::Config("Select a profile to resume a cloud job".into())
+                })?;
+                let lib = library
+                    .as_mut()
+                    .ok_or_else(|| ApiError::Config("Missing library".into()))?;
+                let owner = app_depot_core::user_data::state::Owner::current(lib, id)?;
+                if owner.server.to_string() != *server || owner.user.to_string() != *user {
+                    return Err(ApiError::Authorization(None).into());
+                }
+                serde_json::to_value(lib.resume_cloud_upload(
+                    id,
+                    &client,
+                    &owner,
+                    &Stream { app, group, format },
+                )?)
+                .map_err(LibraryError::Json)?
+            }
+            [cmd, app, group, format, head, source, key]
+                if options.confirm
+                    && matches!(cmd.as_str(), "restore" | "useAlternative" | "keepHead") =>
+            {
+                store.decide(
+                    &Stream { app, group, format },
+                    key.parse().map_err(invalid)?,
+                    head,
+                    source,
+                    cmd,
+                )?
+            }
+            [cmd, app, group, format] => {
+                let stream = Stream { app, group, format };
+                match cmd.as_str() {
+                    "head" => store.head(&stream)?,
+                    "history" => store.history(&stream)?,
+                    _ => return Err(ApiError::Config("Expected head or history".into()).into()),
+                }
+            }
+            [cmd, app, group, format, revision] if cmd == "revision" => {
+                store.revision(&Stream { app, group, format }, revision)?
+            }
+            _ => {
+                return Err(ApiError::Config(
+                    "Expected overview, declaration, head, history or revision".into(),
+                )
+                .into());
+            }
+        };
+        print_json(&result)?;
+        return Ok(());
+    }
     if options.positional[0] == "account" {
         let invalid_uuid = |_| ApiError::Config("expected a UUID".into());
         let invalid_flag = |_| ApiError::Config("expected true or false".into());

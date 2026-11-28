@@ -881,6 +881,7 @@ impl Library {
         revision: &str,
     ) -> Result<std::process::Child, LibraryError> {
         let _lock = self.lifecycle_lock()?;
+        self.reject_incomplete_cloud_apply(profile, release)?;
         if self.release_installation(profile, release)?.is_some() {
             return self.play_manifest(profile, release, association, entry, revision);
         }

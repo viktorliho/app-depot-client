@@ -18,6 +18,7 @@ pub mod telemetry;
 pub mod transfer;
 pub mod tree;
 pub mod tree_download;
+pub mod user_data;
 #[cfg(windows)]
 mod windows_fs;
 #[cfg(windows)]

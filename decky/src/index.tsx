@@ -1,3 +1,4 @@
+import {CloudSaves, type CloudAction, type CloudReport} from './cloud.tsx';
 import React, { useEffect, useRef, useState } from 'react';
 import { callable, definePlugin, toaster } from '@decky/api';
 import { ButtonItem, ConfirmModal, PanelSection, PanelSectionRow, showModal, Spinner, TextField, ToggleField } from '@decky/ui';
@@ -81,6 +82,7 @@ const passwordLogin=rpcMethod<[string,boolean,string,string],{profile:string;use
 const logout=rpcMethod<[string],{revoked:boolean}>('logout');
 type PersonalApp={id:string;name:string;favorite:boolean;hidden:boolean;private:boolean};
 const preference=rpcMethod<[string,string,string,boolean,boolean],boolean>("preference");
+const cloudPanel = rpcMethod<[string,string,string,CloudAction],CloudReport>("cloud_panel");
 const privateLibrary = rpcMethod<[string], {user: string; apps: PersonalApp[]}>('private_library');
 const privatePlay = rpcMethod<[string,string,string], void>('private_play');
 const catalog = rpcMethod<[string, boolean], CatalogApp[]>('catalog');
@@ -417,8 +419,9 @@ function AppDepot() {
         })}>Browse authorized applications · {profile.name}</ButtonItem>
       </PanelSectionRow>)}
       {privateRows.some(app=>app.hidden)&&<PanelSectionRow><ToggleField label="Show hidden applications" checked={showHidden} onChange={setShowHidden}/></PanelSectionRow>}
-      {privateRows.filter(app=>showHidden||!app.hidden).sort((a,b)=>Number(b.favorite)-Number(a.favorite)).map(app=><React.Fragment key={app.id}>
+      {privateRows.filter(app=>showHidden||!app.hidden).sort((a,b)=>Number(b.favorite)-Number(a.favorite)).map(app=><React.Fragment key={app.profile+"/"+app.user+"/"+app.id}>
         <PanelSectionRow>{app.name}</PanelSectionRow>
+        {rows.some(r=>r.id===app.id && r.profile===app.profile)&&<CloudSaves request={action=>cloudPanel(app.profile,app.user,app.id,action)}/>}
         {app.private&&<PanelSectionRow><ButtonItem disabled={busy} onClick={()=>operation(async()=>{
           setPrivateRows([]);await privatePlay(app.profile,app.user,app.id);
         })}>Play</ButtonItem></PanelSectionRow>}

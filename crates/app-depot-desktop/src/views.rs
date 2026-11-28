@@ -1185,6 +1185,10 @@ impl Desktop {
                             });
                         }
 
+                        #[cfg(any(target_os = "linux", windows))]
+                        if let (Some(user),Some(profile))=(&view.user,self.active.clone()) {
+                            self.cloud_controls(ui,&profile,user,id);
+                        }
                         if let Some(developer)=info.as_ref().and_then(|c|c.developer.as_deref()) {
                             ui.label(RichText::new(format!("By {developer}")).size(15.0).color(palette.muted));
                         }

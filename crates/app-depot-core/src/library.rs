@@ -13,7 +13,7 @@ use std::{
 };
 use uuid::Uuid;
 
-const SCHEMA_VERSION: i64 = 9;
+const SCHEMA_VERSION: i64 = 10;
 const MARKER: &str = ".app-depot-library-id";
 
 #[derive(Debug)]
@@ -486,6 +486,7 @@ impl Library {
             && version != 6
             && version != 7
             && version != 8
+            && version != 9
             && version != SCHEMA_VERSION
         {
             return Err(invalid("library schema migration is required"));
@@ -501,6 +502,9 @@ impl Library {
         }
         if version < 9 {
             conn.execute_batch(MIGRATE_V9)?;
+        }
+        if version < 10 {
+            conn.execute_batch(crate::user_data::state::MIGRATE_V10)?;
         }
         conn.execute_batch("CREATE TABLE IF NOT EXISTS release_history_order(profile_id TEXT NOT NULL, release_id TEXT NOT NULL, position INTEGER NOT NULL, PRIMARY KEY(profile_id,release_id), FOREIGN KEY(profile_id,release_id) REFERENCES releases(profile_id,id) ON DELETE CASCADE)")?;
         #[cfg(windows)]
@@ -731,6 +735,7 @@ impl Library {
         tx: &rusqlite::Transaction<'_>,
         id: &ServerProfileId,
     ) -> Result<(), LibraryError> {
+        tx.execute("DELETE FROM cloud_local_owners WHERE profile=?", [&id.0])?;
         tx.execute("INSERT INTO catalog_identity(profile_id,epoch) VALUES(?1,1) ON CONFLICT(profile_id) DO UPDATE SET principal=NULL,epoch=epoch+1",[&id.0])?;
         tx.execute("UPDATE download_jobs SET state='Paused',auto_resume=0 WHERE profile_id=?1 AND state IN ('Queued','Downloading','FetchingInventory','Verifying','Paused')",[&id.0])?;
         Ok(())

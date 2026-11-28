@@ -1,5 +1,6 @@
 //! App Depot catalog and account HTTP APIs.
 pub mod identity;
+pub mod user_data;
 
 use crate::models::{
     App, Artifact, Artwork, Association, AssociationArtifact, Capabilities, DeclarationSnapshot,

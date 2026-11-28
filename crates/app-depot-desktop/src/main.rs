@@ -79,7 +79,11 @@ struct ArtTexture {
     aspect: f32,
 }
 
+#[cfg(any(target_os = "linux", windows))]
+mod cloud_ui;
 struct Desktop {
+    #[cfg(any(target_os = "linux", windows))]
+    cloud: Option<cloud_ui::Panel>,
     #[cfg(target_os = "linux")]
     update_ack: Option<PathBuf>,
     #[cfg(target_os = "linux")]
@@ -161,6 +165,8 @@ impl Desktop {
             egui::TextureOptions::LINEAR,
         );
         let this = Self {
+            #[cfg(any(target_os = "linux", windows))]
+            cloud: None,
             #[cfg(target_os = "linux")]
             update_ack: None,
             #[cfg(target_os = "linux")]
@@ -295,6 +301,16 @@ impl Desktop {
     fn poll(&mut self, ctx: &egui::Context) {
         while let Ok(event) = self.worker.events.try_recv() {
             match event {
+                #[cfg(any(target_os = "linux", windows))]
+                Event::Cloud(profile, user, app, report) => {
+                    if let Some(panel) = self
+                        .cloud
+                        .as_mut()
+                        .filter(|p| p.matches(&profile, &user, &app))
+                    {
+                        panel.report = Some(report);
+                    }
+                }
                 Event::Snapshot(s) => {
                     let selected = s.selected.clone();
                     #[cfg(windows)]
@@ -314,6 +330,10 @@ impl Desktop {
                             .find(|p| &p.id == id)
                             .and_then(|p| p.account_id.as_ref());
                         if previous != current {
+                            #[cfg(any(target_os = "linux", windows))]
+                            {
+                                self.cloud = None;
+                            }
                             self.textures.clear();
                             self.art_requested.clear();
                             self.selected_app = None;
