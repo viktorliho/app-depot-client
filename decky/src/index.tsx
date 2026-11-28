@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { callable, definePlugin, toaster } from '@decky/api';
 import { ButtonItem, ConfirmModal, PanelSection, PanelSectionRow, showModal, Spinner, TextField, ToggleField } from '@decky/ui';
 import { artwork, details, reconcile, steamId } from './steam.ts';
-import type { Bridge, CatalogApp, Observation } from './steam.ts';
+import type { Bridge, CatalogApp, Observation, ShortcutVisibility } from './steam.ts';
 import { accountTarget } from './account.ts';
 import { describeInstalled, removalPrompt } from './installed.ts';
 
@@ -11,6 +11,7 @@ type Status = { privacyPending: number; runtimes: string[]; windowsRuntime: stri
 type Steam = Parameters<typeof reconcile>[1];
 const environment = window as unknown as {
   SteamClient?: { Apps?: Steam; System?: { OpenInSystemBrowser?(url: string): void } };
+  collectionStore?: ShortcutVisibility['collection'];
   App?: { m_CurrentUser?: { strSteamID?: string } };
 };
 const deckyReleases = 'https://github.com/viktorliho/app-depot-client/releases';
@@ -144,7 +145,7 @@ const refresh = (profile: string): Promise<void> => {
         artIssues.push(...issues);
         artworkRetry.add(key);
       } else artworkRetry.delete(key);
-    });
+    }, { store: window.localStorage, collection: environment.collectionStore });
     reportBackground('artwork', artIssues.length ? `${artIssues.length} artwork issue(s) · ${artIssues[0]}` : '');
     reportBackground('sync', problems.length ? `${problems.length} Steam reconciliation issue(s) · ${problems[0]}` : '');
     lastOperations = problems.length ? 'Synchronization finished with issues. See Diagnostics.' : `${rows.filter(row => !row.stale && row.publicShortcut).length} Steam shortcuts reconciled`;
@@ -399,7 +400,7 @@ function AppDepot() {
           Synchronize {profile.origin}
         </ButtonItem>
       </PanelSectionRow>)}
-      {status?.profiles.filter(p=>p.authenticated).map(p=><PanelSectionRow key={"logout"+p.id}><ButtonItem disabled={busy} onClick={()=>operation(async()=>{setPrivateRows([]);setRows([]); const result=await logout(p.id);setMessage(result.revoked?"Signed out. Device session revoked.":"Signed out locally.");})}>Sign out of {p.name}</ButtonItem></PanelSectionRow>)}
+      {status?.profiles.filter(p=>p.authenticated).map(p=><PanelSectionRow key={"logout"+p.id}><ButtonItem disabled={busy} onClick={()=>operation(async()=>{setPrivateRows([]);setRows([]); const result=await logout(p.id);await update();await refresh(p.id);setMessage(result.revoked?"Signed out. Device session revoked.":"Signed out locally.");})}>Sign out of {p.name}</ButtonItem></PanelSectionRow>)}
       {message && <PanelSectionRow><div role="status" style={{ whiteSpace: 'pre-wrap' }}>{message}</div></PanelSectionRow>}
     </PanelSection>
     <PanelSection title="Personal library">
@@ -419,7 +420,8 @@ function AppDepot() {
         {([[app.favorite?"Remove favorite":"Favorite",!app.favorite,app.hidden],[app.hidden?"Restore":"Hide",app.favorite,!app.hidden]] as const).map(([label,favorite,hidden])=>
           <PanelSectionRow key={label}><ButtonItem disabled={busy} onClick={()=>operation(async()=>{
             await preference(app.profile,app.user,app.id,favorite,hidden);
-            setPrivateRows(rows=>rows.map(v=>v.id===app.id?{...v,favorite,hidden}:v));
+            setPrivateRows(rows=>rows.map(v=>v.profile===app.profile && v.user===app.user && v.id===app.id?{...v,favorite,hidden}:v));
+            if (hidden !== app.hidden && !app.private) await refresh(app.profile);
           })}>{label}</ButtonItem></PanelSectionRow>)}
       </React.Fragment>)}
     </PanelSection>

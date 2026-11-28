@@ -210,3 +210,45 @@ test('artwork failure and recovery are reported independently of shortcut reconc
   assert.deepEqual(await reconcile(bridge, steam, () => '123', 'profile', [app('a', 'Fixture')], wait, report), []);
   assert.deepEqual(reports[1], ['a', []]);
 });
+
+test('Hidden affects only verified existing bindings and restores only plugin-hidden shortcuts', async () => {
+  const id = 0x80000005;
+  const row = app('one', 'Public game');
+  let bound: number | null = null;
+  let owned = true;
+  let hidden = false;
+  let marker: string | null = null;
+  const mutations: boolean[] = [];
+  const bridge: Bridge = {
+    async shortcut() { return owned ? { action: 'keep', appid: id } : { action: 'pending' }; },
+    async binding() { return bound; },
+    async acknowledge() { throw new Error('unexpected creation'); },
+    async artwork() { return null; },
+  };
+  const steam = {
+    async AddShortcut() { throw new Error('unexpected creation'); },
+    RegisterForAppDetails(_id: number, callback: (value: any) => void) {
+      callback({ unAppID: id, strDisplayName: row.name, strShortcutExe: 'play' });
+      return { unregister() {} };
+    },
+  };
+  const sync = (preference: boolean) => reconcile(bridge, steam, () => '123', 'profile',
+    [{ ...row, hidden: preference }], wait, undefined, {
+      store: { getItem: () => marker, setItem: (_, value) => { marker = value; }, removeItem: () => { marker = null; } },
+      collection: { BIsHidden: () => hidden, SetAppsAsHidden(ids, value) {
+        assert.deepEqual(ids, [id]); hidden = value; mutations.push(value);
+      } },
+    });
+  assert.deepEqual(await sync(true), []);
+  bound = id;
+  owned = false;
+  assert.match((await sync(true))[0], /ownership/);
+  owned = true;
+  assert.deepEqual(await sync(true), []);
+  assert.deepEqual(await sync(true), []);
+  assert.deepEqual(await sync(false), []);
+  hidden = true; // Independently hidden in Steam.
+  assert.deepEqual(await sync(true), []);
+  assert.deepEqual(await sync(false), []);
+  assert.deepEqual(mutations, [true, false]);
+});

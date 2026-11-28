@@ -73,10 +73,46 @@ export function details(steam: SteamMethods, appid: number): Promise<Observation
   });
 }
 
+export type ShortcutVisibility = {
+  store: Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
+  collection?: {
+    BIsHidden(id: number): boolean | undefined;
+    SetAppsAsHidden(ids: number[], hidden: boolean): void;
+  };
+};
+
+async function applyVisibility(
+  bridge: Bridge, steam: SteamMethods, visibility: ShortcutVisibility, account: string,
+  profile: string, row: CatalogApp, guard: () => void, wait: () => Promise<void>,
+) {
+  const key = `app-depot:hidden/${account}/${profile}/${row.id}`;
+  const recorded = visibility.store.getItem(key);
+  if (!row.hidden && recorded === null) return;
+  const id = await bridge.binding(account, profile, row.id);
+  if (id === null || (!row.hidden && recorded !== String(id))) return;
+  const observed = await details(steam, id);
+  guard();
+  const verified = await bridge.shortcut(account, profile, row.id, row.name, observed);
+  guard();
+  if (verified.action !== 'keep' || verified.appid !== id) throw new Error('Shortcut visibility awaits ownership verification');
+  const collection = visibility.collection;
+  if (!collection) throw new Error('Steam hidden collection unavailable');
+  const hidden = Boolean(row.hidden);
+  if (Boolean(collection.BIsHidden(id)) !== hidden) {
+    if (hidden) visibility.store.setItem(key, String(id));
+    collection.SetAppsAsHidden([id], hidden);
+    if (Boolean(collection.BIsHidden(id)) !== hidden) await wait();
+    guard();
+    if (Boolean(collection.BIsHidden(id)) !== hidden) throw new Error('Steam visibility awaits confirmation');
+  }
+  if (!hidden) visibility.store.removeItem(key);
+}
+
 export async function reconcile(
   bridge: Bridge, steam: SteamMethods, currentAccount: () => string,
   profile: string, rows: CatalogApp[], wait: () => Promise<void>,
   onArtworkIssues?: (app: string, issues: string[]) => void,
+  visibility?: ShortcutVisibility,
 ): Promise<string[]> {
   const account = currentAccount();
   const guard = () => {
@@ -84,9 +120,11 @@ export async function reconcile(
   };
   const issues: string[] = [];
   for (const row of rows) {
-    if (row.stale || row.hidden || row.publicShortcut !== true) continue;
+    if (row.stale || row.publicShortcut !== true) continue;
     try {
       guard();
+      if (visibility) await applyVisibility(bridge, steam, visibility, account, profile, row, guard, wait);
+      if (row.hidden) continue;
       if (!steam.AddShortcut || !steam.RegisterForAppDetails) throw new Error('Steam shortcut API or readback is unavailable');
       const plan = (observed?: Observation) => observed
         ? bridge.shortcut(account, profile, row.id, row.name, observed)
