@@ -153,6 +153,7 @@ impl Library {
         profile: &ServerProfileId,
         release: &str,
     ) -> Result<Vec<LaunchCandidate>, LibraryError> {
+        self.require_catalog_entry(profile, "releases", release)?;
         #[cfg(any(target_os = "linux", windows))]
         if self.release_installation(profile, release)?.is_some() {
             return Ok(self

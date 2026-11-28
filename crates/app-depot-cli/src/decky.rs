@@ -72,8 +72,7 @@ fn profile_client(library: &Library, id: &ServerProfileId) -> Result<ApiClient, 
     if profile.archived {
         return Err(LibraryError::Invalid("Server profile is archived".into()).into());
     }
-    Ok(ApiClient::new(
-        &profile.origin,
+    Ok(profile.connect(
         profile_token(&profile)?,
         profile.origin.starts_with("http://"),
     )?)
@@ -105,6 +104,8 @@ pub(super) fn error_code(error: &CliError) -> &'static str {
                 "http_consent_required"
             }
             ApiError::Config(message) if message == "invalid Bearer token" => "invalid_token",
+            ApiError::Config(message) if message == "pairing_expired" => "pairing_expired",
+            ApiError::Config(message) if message == "pairing_denied" => "pairing_denied",
             ApiError::Config(_) => "invalid_url",
             ApiError::Transport(details) => {
                 let details = details.to_ascii_lowercase();
@@ -139,7 +140,7 @@ pub(super) fn error_code(error: &CliError) -> &'static str {
 
 fn public_profile(profile: &app_depot_core::library::Profile) -> Value {
     json!({"id":profile.id,"origin":profile.origin,"name":profile.name,
-        "authenticated":profile.credential_ref.is_some(),"status":profile.connection_status,
+        "authenticated":profile.credential_ref.is_some(),"userId":profile.account_id,"username":profile.account_name,"status":profile.connection_status,
         "lastSync":profile.last_sync})
 }
 
@@ -205,7 +206,9 @@ fn catalog(library: &Library, profile: &ServerProfileId) -> Result<Value, CliErr
             }
         }
         if !row.stale || !selected.is_empty() {
-            rows.push(json!({"id":app.id,"name":app.name,"stale":row.stale,
+            let (favorite, hidden) = library.preference(profile, &app.id)?;
+            rows.push(json!({"id":app.id,"name":app.name,"stale":row.stale,"favorite":favorite,"hidden":hidden,
+                "publicShortcut":app.visibility == "Public" && app.state == "Published",
                 "downloaded":downloaded,"installations":selected}));
         }
     }
@@ -281,7 +284,7 @@ pub(super) fn run_decky(options: &Options) -> Result<(), CliError> {
     if options
         .positional
         .get(1)
-        .is_some_and(|action| action == "play")
+        .is_some_and(|action| matches!(action.as_str(), "play" | "private-play"))
         && gamescope::display_unavailable()
     {
         return Err(CliError::Decky("steam_game_display_unavailable"));
@@ -312,14 +315,57 @@ pub(super) fn run_decky(options: &Options) -> Result<(), CliError> {
     let mut library = open_library(options)?;
     let args = &options.positional;
     match args.as_slice() {
-        [_, action] if action == "status" => print_json(&json!({
-            "profiles": library.profiles(false)?.iter().map(public_profile).collect::<Vec<_>>(),
-            "library": selected_library_paths(options)?.content,
-            "usage": library.storage_usage()?,
-            "runtimes": manifest::runtimes(),
-            "windowsRuntime": manifest::default_runtime(&library)?,
-            "version": env!("CARGO_PKG_VERSION"),
-        }))?,
+        [_, action, id] if matches!(action.as_str(), "pair" | "password-login") => {
+            super::device_login(
+                &mut library,
+                &ServerProfileId(id.clone()),
+                action,
+                "decky",
+                "Steam Deck",
+                app_depot_core::secrets::store_steam_device_token,
+            )?;
+        }
+        [_, action, id] if action == "logout" => {
+            let profile = library.profile(&ServerProfileId(id.clone()))?;
+            let mut revoked = false;
+            if let Some(reference) = profile.credential_ref.as_deref() {
+                if let Ok(api) = profile_client(&library, &profile.id)
+                    && let Some(server) = profile.server_id()?
+                    && let Ok(me) = api.verify_identity(server)
+                    && let Ok(user) = me.user_id.parse()
+                {
+                    revoked = matches!(
+                        me.session,
+                        app_depot_core::api::identity::Session::Device { .. }
+                    ) && api.end_device_session(server, user).is_ok();
+                }
+                library.set_credential_ref(&profile.id, None)?;
+                NativeSecrets.delete(reference)?;
+            } else {
+                library.set_credential_ref(&profile.id, None)?;
+            }
+            print_json(&json!({"revoked":revoked}))?;
+        }
+        [_, action] if action == "status" => {
+            for profile in library.profiles(false)? {
+                if profile.account_id.is_some() {
+                    match profile_token(&profile) {
+                        Ok(token) => {
+                            let _ = library.restore_account(&profile, token, true);
+                        }
+                        Err(_) => library.lock_profile_account(&profile.id)?,
+                    }
+                }
+            }
+            print_json(&json!({
+                "profiles": library.profiles(false)?.iter().map(public_profile).collect::<Vec<_>>(),
+                "library": selected_library_paths(options)?.content,
+                "usage": library.storage_usage()?,
+                "runtimes": manifest::runtimes(),
+                "windowsRuntime": manifest::default_runtime(&library)?,
+                "version": env!("CARGO_PKG_VERSION"),
+            }))?;
+        }
         [_, action, path] if action == "set-runtime" => {
             manifest::set_runtime(&library, path)?;
             print_json(&json!(true))?;
@@ -327,6 +373,13 @@ pub(super) fn run_decky(options: &Options) -> Result<(), CliError> {
         [_, action] if action == "installed" => {
             let mut rows = Vec::new();
             for profile in library.profiles(false)? {
+                if profile.account_id.is_some()
+                    && library
+                        .restore_account(&profile, profile_token(&profile)?, true)
+                        .is_err()
+                {
+                    continue;
+                }
                 for app in library.cached_apps(&profile.id)? {
                     let app = app.value;
                     if let Some(item) = library.local_uninstall_preview(&profile.id, &app.id)? {
@@ -341,7 +394,10 @@ pub(super) fn run_decky(options: &Options) -> Result<(), CliError> {
         }
         [_, action, profile, app, revision] if action == "uninstall" => {
             let profile = ServerProfileId(profile.clone());
-            library.profile(&profile)?;
+            let p = library.profile(&profile)?;
+            if p.account_id.is_some() {
+                library.restore_account(&p, profile_token(&p)?, true)?;
+            }
             if !library
                 .cached_apps(&profile)?
                 .iter()
@@ -395,6 +451,12 @@ pub(super) fn run_decky(options: &Options) -> Result<(), CliError> {
         }
         [_, action, id] if action == "sync" || action == "catalog" => {
             let profile = ServerProfileId(id.clone());
+            if action == "catalog" {
+                let p = library.profile(&profile)?;
+                if p.account_id.is_some() {
+                    library.restore_account(&p, profile_token(&p)?, true)?;
+                }
+            }
             if action == "sync" {
                 let client = profile_client(&library, &profile)?;
                 library.sync(&profile, &client)?;
@@ -405,7 +467,77 @@ pub(super) fn run_decky(options: &Options) -> Result<(), CliError> {
             let client = profile_client(&library, &ServerProfileId(id.clone()))?;
             print_json(&artwork(&client, app, role, state == "color", known)?)?;
         }
-        [_, action, id, app] if action == "play" => return play(options, library, id, app),
+        [_, action, id, app] if action == "audit-binding" => {
+            print_json(&library.last_known_public(&ServerProfileId(id.clone()), app)?)?;
+        }
+        [_, action, id, app] if action == "shortcut-name" => {
+            let profile = ServerProfileId(id.clone());
+            let allowed = library.cached_apps(&profile)?.into_iter().find(|row| {
+                row.value.id == *app
+                    && !row.stale
+                    && row.value.visibility == "Public"
+                    && row.value.state == "Published"
+            });
+            print_json(&allowed.map(|row| row.value.name))?;
+        }
+        [_, action, id] if action == "private-library" => {
+            let profile = library.profile(&ServerProfileId(id.clone()))?;
+            let expected = profile
+                .server_id()?
+                .ok_or(CliError::Decky("authentication_required"))?;
+            let client = profile_client(&library, &profile.id)?;
+            let me = client.verify_identity(expected)?;
+            let apps = client.list_apps(
+                client
+                    .ensure_read_compatible()?
+                    .page_size()
+                    .map_err(ApiError::Incompatible)?,
+            )?;
+            let prefs = client.library_preferences(
+                expected,
+                me.user_id
+                    .parse()
+                    .map_err(|_| CliError::Decky("authentication_required"))?,
+            )?;
+            let prefs = prefs
+                .into_iter()
+                .map(|p| (p.app_id, (p.favorite, p.hidden)))
+                .collect::<std::collections::HashMap<_, _>>();
+            let items=apps.into_iter().map(|app|{
+                let (favorite,hidden)=prefs.get(&app.id).copied().unwrap_or_default();
+                json!({"id":app.id,"name":app.name,"private":app.visibility=="Private","favorite":favorite,"hidden":hidden})
+            }).collect::<Vec<_>>();
+            print_json(&json!({"user":me.user_id,"apps":items}))?;
+        }
+        [_, action, id, user, app, favorite, hidden] if action == "preference" => {
+            let profile = ServerProfileId(id.clone());
+            let api = profile_client(&library, &profile)?;
+            let flag = |v: &str| {
+                v.parse::<bool>()
+                    .map_err(|_| CliError::Decky("invalid_preference"))
+            };
+            library.update_preference(&profile, &api, user, app, flag(favorite)?, flag(hidden)?)?;
+            print_json(&json!(true))?;
+        }
+        [_, action, id, user, app] if action == "private-play" => {
+            let profile = library.profile(&ServerProfileId(id.clone()))?;
+            let server = profile
+                .server_id()?
+                .ok_or(CliError::Decky("authentication_required"))?;
+            let client = profile_client(&library, &profile.id)?;
+            client.verify_owner(
+                server,
+                user.parse()
+                    .map_err(|_| CliError::Decky("authentication_required"))?,
+            )?;
+            let authorized = client.app(app)?;
+            if authorized.visibility != "Private" {
+                return Err(CliError::Decky("shortcut_access_unavailable"));
+            }
+            library.sync(&profile.id, &client)?;
+            return play(options, library, id, app, Some(authorized.name));
+        }
+        [_, action, id, app] if action == "play" => return play(options, library, id, app, None),
         _ => return Err(ApiError::Config("Invalid Decky operation".into()).into()),
     }
     Ok(())
@@ -480,19 +612,35 @@ fn supervise(
     }
 }
 
-fn play(options: &Options, mut library: Library, id: &str, app: &str) -> Result<(), CliError> {
+fn play(
+    options: &Options,
+    mut library: Library,
+    id: &str,
+    app: &str,
+    private_name: Option<String>,
+) -> Result<(), CliError> {
     let profile = ServerProfileId(id.into());
     let stop = Arc::new(AtomicBool::new(false));
     for signal in [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM] {
         signal_hook::flag::register(signal, stop.clone()).map_err(LibraryError::Io)?;
     }
     let path = selection_path(options, id, app)?;
+    let name = match private_name {
+        Some(name) => name,
+        None => {
+            library
+                .cached_apps(&profile)?
+                .into_iter()
+                .find(|row| row.value.id == app)
+                .filter(|row| {
+                    !row.stale && row.value.visibility == "Public" && row.value.state == "Published"
+                })
+                .ok_or(CliError::Decky("shortcut_access_unavailable"))?
+                .value
+                .name
+        }
+    };
     let choices = candidates(&library, &profile, app)?;
-    let name = library
-        .cached_apps(&profile)?
-        .into_iter()
-        .find(|row| row.value.id == app)
-        .map_or_else(|| "App Depot".into(), |row| row.value.name);
     let saved = fs::read(&path)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Vec<String>>(&bytes).ok());

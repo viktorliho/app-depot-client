@@ -129,15 +129,35 @@ class Plugin:
         self.ledger = self.data / "bindings.json"
         self.lock = asyncio.Lock()
         self.children = set()
+        self.pair_child = None
+        self.pair_result = {"state": "idle"}
         self.closing = False
+        # Record the privacy work even if Steam or the Server is unavailable.
+        ledger = self._load()
+        changed = False
+        for key, binding in ledger.items():
+            if binding.get("anonymized") or binding.get("privacyPending"):
+                continue
+            _, profile, app = key.split("/")
+            if not await self._rust("decky", "audit-binding", identity(profile), identity(app)):
+                binding["privacyPending"] = True
+                changed = True
+        if changed:
+            self._save(ledger)
 
     async def _unload(self):
         self.closing = True
         children = list(self.children)
         for child in children:
             if child.returncode is None:
-                child.kill()
-        await asyncio.gather(*(child.wait() for child in children))
+                child.terminate()
+        try:
+            await asyncio.wait_for(asyncio.gather(*(child.wait() for child in children)), 8)
+        except asyncio.TimeoutError:
+            for child in children:
+                if child.returncode is None:
+                    child.kill()
+            await asyncio.gather(*(child.wait() for child in children))
 
     async def _rust(self, *args, token="", allow_http=False, image=None):
         if self.closing:
@@ -163,10 +183,17 @@ class Plugin:
                     raise ValueError("Invalid cached grid")
             case ("decky", "test", origin) | ("--json", "profile", "add", "App Depot Server", origin):
                 self._origin(origin)
-            case ("decky", "sync" | "catalog", profile) | ("profile", "token-remove", profile):
+            case ("decky", "sync" | "catalog" | "private-library" | "pair" | "password-login" | "logout", profile) | ("profile", "token-remove", profile):
                 identity(profile)
             case ("profile", "token-set", profile, "--token-stdin"):
                 identity(profile)
+            case ("decky", "shortcut-name" | "audit-binding", profile, app):
+                identity(profile)
+                identity(app)
+            case ("decky", "private-play", profile, user, app) | ("decky", "preference", profile, user, app, "true" | "false", "true" | "false"):
+                identity(profile)
+                identity(user)
+                identity(app)
             case ("decky", "artwork", profile, app, role, "muted" | "color", known) if role in ROLES:
                 identity(profile)
                 identity(app)
@@ -184,16 +211,45 @@ class Plugin:
             env.setdefault("DBUS_SESSION_BUS_ADDRESS", f"unix:path={runtime / 'bus'}")
         if not isinstance(token, str) or len(token.encode()) > 16384 or any(c in token for c in ("\r", "\n", "\0")):
             raise RpcFailure("invalid_token")
+        if args[:2] == ("decky", "private-play") and not env.get("DISPLAY"):
+            # Loader is a service. SteamOS publishes Gaming Mode's active display
+            # in the session runtime directory; never source it as shell code.
+            try:
+                fd = os.open(runtime / "gamescope-environment", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                with os.fdopen(fd, "rb") as stream:
+                    metadata = os.fstat(fd)
+                    if metadata.st_uid == os.getuid() and stat.S_ISREG(metadata.st_mode) and metadata.st_size <= 65536:
+                        fields = dict(line.split("=", 1) for line in stream.read(65537).decode().splitlines() if "=" in line)
+                        if re.fullmatch(r":[0-9]+(?:\.[0-9]+)?", fields.get("DISPLAY", "")):
+                            env["DISPLAY"] = fields["DISPLAY"]
+                        if re.fullmatch(r"gamescope-[0-9]+", fields.get("GAMESCOPE_WAYLAND_DISPLAY", "")):
+                            env["GAMESCOPE_WAYLAND_DISPLAY"] = fields["GAMESCOPE_WAYLAND_DISPLAY"]
+                        if fields.get("STEAM_MULTIPLE_XWAYLANDS") == "1":
+                            env["STEAM_MULTIPLE_XWAYLANDS"] = "1"
+            except (OSError, UnicodeError):
+                pass
         flags = ["--allow-insecure-http"] if allow_http else []
         child = await asyncio.create_subprocess_exec(
             str(self.plugin / "bin/app-depot"), *flags, *args, stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=env,
+            stdout=asyncio.subprocess.DEVNULL if args[:2] == ("decky", "private-play") else asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL if args[:2] == ("decky", "private-play") else asyncio.subprocess.PIPE, env=env,
         )
         self.children.add(child)
         try:
             if self.closing:
                 raise RuntimeError("App Depot is reloading")
-            output, error = await asyncio.wait_for(child.communicate(image if args == ("decky", "mute-grid") else token.encode()), 180)
+            if args[:2] == ("decky", "pair"):
+                self.pair_child = child
+                challenge = json.loads(await asyncio.wait_for(child.stdout.readline(), 45))
+                self.pair_result = {"state": "pending", "code": challenge["code"], "verification": challenge["verification"]}
+            if args[:2] == ("decky", "private-play"):
+                await child.communicate()
+                if child.returncode:
+                    raise RpcFailure("private_launch_failed")
+                return None
+            response = child.communicate(image if args == ("decky", "mute-grid") else token.encode())
+            # Core observes the Server challenge lifetime and the advertised poll interval.
+            output, error = await response if args[:2] == ("decky", "pair") else await asyncio.wait_for(response, 180)
             if child.returncode:
                 try:
                     code = json.loads(error)["code"]
@@ -212,10 +268,13 @@ class Plugin:
     async def request(self, method, *args):
         operations = {
             "set_runtime": self.set_runtime, "status": self.status, "discover": self.discover, "test": self.test,
+            "pair_start": self.pair_start, "pair_status": self.pair_status, "pair_cancel": self.pair_cancel,
+            "password_login": self.password_login, "logout": self.logout,
+            "preference": self.preference, "private_library": self.private_library, "private_play": self.private_play,
             "configure": self.configure, "catalog": self.catalog, "artwork": self.artwork,
             "shortcut": self.shortcut, "acknowledge": self.acknowledge, "binding": self.binding,
             "launch_issue": self.launch_issue, "installed": self.installed, "uninstall": self.uninstall,
-            "grid_states": self.grid_states, "finish_grids": self.finish_grids,
+            "privacy_cleanup": self.privacy_cleanup, "grid_states": self.grid_states, "finish_grids": self.finish_grids,
         }
         if not isinstance(method, str) or method not in operations:
             return {"ok": False, "code": "internal"}
@@ -253,6 +312,7 @@ class Plugin:
 
     async def status(self):
         result = await self._rust("decky", "status")
+        result["privacyPending"] = sum(bool(binding.get("privacyPending")) for binding in self._load().values())
         result["coreVersion"] = result["version"]
         result["version"] = self.package_version()
         return result
@@ -281,8 +341,81 @@ class Plugin:
                 raise RpcFailure("saved_credentials")
             return ident
 
+    async def _login_profile(self, origin, allow_http):
+        self._origin(origin)
+        profiles = (await self.status())["profiles"]
+        profile = next((p for p in profiles if p["origin"].rstrip("/") == origin.rstrip("/")), None)
+        if profile is None:
+            profile = await self._rust("--json", "profile", "add", "App Depot Server", origin, allow_http=allow_http)
+        return identity(profile["id"])
+
+    async def pair_start(self, origin, allow_http):
+        async with self.lock:
+            if getattr(self, "pair_task", None) and not self.pair_task.done():
+                raise RpcFailure("pairing_busy")
+            profile = await self._login_profile(origin, allow_http)
+            self.pair_result = {"state": "starting"}
+            async def run():
+                try:
+                    result = await self._rust("decky", "pair", profile)
+                    self.pair_result = {"state": "authorized", "profile": profile, "username": result["username"]}
+                except RpcFailure as error:
+                    self.pair_result = {"state": error.code}
+                except Exception:
+                    self.pair_result = {"state": "pairing_failed"}
+                finally:
+                    self.pair_child = None
+            self.pair_task = asyncio.create_task(run())
+            return self.pair_result
+
+    async def pair_status(self):
+        return self.pair_result
+
+    async def pair_cancel(self):
+        task = getattr(self, "pair_task", None)
+        if task and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            self.pair_result = {"state": "cancelled"}
+        return self.pair_result
+
+    async def password_login(self, origin, allow_http, username, password):
+        profile = await self._login_profile(origin, allow_http)
+        result = await self._rust("decky", "password-login", profile, token=json.dumps({"username": username, "password": password}))
+        return {"profile": profile, "username": result["username"]}
+
+    async def logout(self, profile):
+        return await self._rust("decky", "logout", identity(profile))
+
+    async def preference(self, profile, user, app, favorite, hidden):
+        if type(favorite) is not bool or type(hidden) is not bool:
+            raise ValueError("Invalid preference")
+        return await self._rust("decky", "preference", identity(profile), identity(user), identity(app),
+                                str(favorite).lower(), str(hidden).lower())
+
+    async def private_library(self, profile):
+        return await self._rust("decky", "private-library", identity(profile))
+
+    async def private_play(self, profile, user, app):
+        return await self._rust("decky", "private-play", identity(profile), identity(user), identity(app))
+
     async def catalog(self, profile, refresh):
-        return await self._rust("decky", "sync" if refresh else "catalog", identity(profile))
+        rows = await self._rust("decky", "sync" if refresh else "catalog", identity(profile))
+        if refresh:
+            public = {row["id"] for row in rows if row.get("publicShortcut") and not row["stale"]}
+            async with self.lock:
+                ledger = self._load()
+                for key, binding in ledger.items():
+                    _, bound_profile, app = key.split("/")
+                    if profile != bound_profile:
+                        continue
+                    if app not in public and not binding.get("anonymized"):
+                        binding["privacyPending"] = True
+                    if app in public:
+                        binding.pop("privacyPending", None)
+                        binding.pop("anonymized", None)
+                self._save(ledger)
+        return rows
 
     async def launch_issue(self):
         base = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
@@ -328,8 +461,35 @@ class Plugin:
                     if revision.endswith((":true:png1", ":false:png1")):
                         modes.append(revision.endswith(":false:png1"))
                 result.append({"profile": profile, "app": app, "modes": modes,
+                               "privacyPending": bool(binding.get("privacyPending")),
                                "pending": bool(binding.get("pendingGrids"))})
             return result
+
+    async def privacy_cleanup(self, account, profile, app, observation):
+        async with self.lock:
+            ledger, _, binding = self._binding(account, profile, app)
+            if not binding or not binding.get("privacyPending"):
+                return False
+            row = self._owned(account, binding, observation)
+            disk = self._owned(account, binding)
+            if not disk or not row or not binding.get("confirmed"):
+                raise RpcFailure("shortcut_ownership")
+            neutral = "App Depot"
+            if row["appname"] != neutral and row["appname"] in (binding["name"], binding.get("rename")):
+                return True
+            if row["appname"] != neutral:
+                raise RpcFailure("shortcut_changed")
+            if disk.get("appname") != row["appname"]:
+                raise RpcFailure("shortcut_unconfirmed")
+            for role, state in binding["artwork"].items():
+                for path in self._grid(account, row["appid"], role):
+                    if path.is_file() and self._hash(path) in (state.get("digest"), state.get("pendingDigest")):
+                        path.unlink()
+            binding.update(name=neutral, artwork={}, anonymized=True)
+            for field in ("rename", "privacyPending", "pendingGrids"):
+                binding.pop(field, None)
+            self._save(ledger)
+            return False
 
     async def finish_grids(self, account, profile, app):
         async with self.lock:
@@ -424,12 +584,19 @@ class Plugin:
             field: value for field, value in expected.items() if values[field] != value
         }}
 
+    async def _public_name_matches(self, profile, app, name):
+        return await self._rust("decky", "shortcut-name", identity(profile), identity(app)) == name
+
     async def shortcut(self, account, profile, app, name, observation=None):
         if not isinstance(name, str) or not name.strip() or len(name) > 512 or "\0" in name:
             raise ValueError("Invalid shortcut display name")
         async with self.lock:
             ledger, key, binding = self._binding(account, profile, app)
+            if not await self._public_name_matches(profile, app, name):
+                raise RpcFailure("shortcut_access_unavailable")
             if binding is not None:
+                if binding.get("privacyPending") or binding.get("anonymized"):
+                    raise RpcFailure("shortcut_access_unavailable")
                 if observation is None and binding.get("appid") is not None:
                     return {"action": "inspect", "appid": binding["appid"]}
                 if observation is not None:
@@ -514,6 +681,8 @@ class Plugin:
             raise ValueError("Unknown artwork role")
         async with self.lock:
             ledger, _, binding = self._binding(account, profile, app)
+            if binding and (binding.get("privacyPending") or binding.get("anonymized")):
+                return None
             row = self._owned(account, binding, observation)
             if not row or binding.get("appid") is None:
                 return None

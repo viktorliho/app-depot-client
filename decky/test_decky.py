@@ -12,7 +12,7 @@ import sys
 import tempfile
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 from urllib.error import HTTPError
 from urllib.request import Request
 from zipfile import ZipFile, ZipInfo
@@ -69,6 +69,7 @@ class ConnectionTests(unittest.IsolatedAsyncioTestCase):
         plugin = main.Plugin()
         with tempfile.TemporaryDirectory() as root:
             plugin.plugin = Path(root)
+            plugin.ledger = Path(root) / "bindings.json"
             (plugin.plugin / "package.json").write_text(json.dumps({
                 "name": "app-depot-decky", "version": "0.1.0-beta.6",
             }))
@@ -79,7 +80,7 @@ class ConnectionTests(unittest.IsolatedAsyncioTestCase):
 
             plugin._rust = rust
             self.assertEqual(await plugin.request("status"), {
-                "ok": True, "value": {"version": "0.1.0-beta.6", "coreVersion": "0.1.3"},
+                "ok": True, "value": {"version": "0.1.0-beta.6", "coreVersion": "0.1.3", "privacyPending": 0},
             })
             for operation in ("check_update", "verify_update", "update_progress"):
                 self.assertEqual(await plugin.request(operation), {"ok": False, "code": "internal"})
@@ -95,6 +96,7 @@ class ShortcutTests(unittest.IsolatedAsyncioTestCase):
         self.plugin.plugin = self.root / "plugin"
         self.plugin.data = self.root / "private"
         self.plugin.data.mkdir()
+        self.plugin._public_name_matches = AsyncMock(return_value=True)
         self.plugin.lock = asyncio.Lock()
         self.plugin.ledger = self.plugin.data / "bindings.json"
         self.config = self.plugin._config(ACCOUNT)
@@ -132,6 +134,31 @@ class ShortcutTests(unittest.IsolatedAsyncioTestCase):
         other = await self.plugin.shortcut(ACCOUNT, OTHER, APP, "Same")
         self.assertEqual(other["action"], "create")
         self.assertNotEqual(other["target"], plan["target"])
+
+    async def test_private_binding_cleanup_waits_for_live_and_disk_ownership(self):
+        plan = await self.plugin.shortcut(ACCOUNT, PROFILE, APP, "Same")
+        self.write(self.foreign, self.owned(plan))
+        await self.plugin.shortcut(ACCOUNT, PROFILE, APP, "Same")
+        ledger = self.plugin._load()
+        binding = next(iter(ledger.values()))
+        binding["privacyPending"] = True
+        image = self.config/"grid"/f"{ID}p.png"
+        image.write_bytes(b"managed artwork")
+        binding["artwork"]={"steam.grid.vertical":{"digest":hashlib.sha256(image.read_bytes()).hexdigest()}}
+        self.plugin._save(ledger)
+        observe=dict(appid=ID,appname="Same",exe=plan["target"],launchoptions=plan["options"])
+        with self.assertRaises(main.RpcFailure):
+            await self.plugin.privacy_cleanup(ACCOUNT,PROFILE,APP,{**observe,"exe":"foreign"})
+        self.assertTrue(image.exists())
+        self.assertTrue(await self.plugin.privacy_cleanup(ACCOUNT,PROFILE,APP,observe))
+        self.write(self.foreign,self.owned(plan,"App Depot"))
+        self.assertFalse(await self.plugin.privacy_cleanup(ACCOUNT,PROFILE,APP,{**observe,"appname":"App Depot"}))
+        self.assertFalse(image.exists())
+        self.assertTrue(next(iter(self.plugin._load().values()))["anonymized"])
+        self.assertEqual(await self.plugin.binding(ACCOUNT, PROFILE, APP), ID)
+        self.plugin._public_name_matches.return_value=False
+        with self.assertRaises(main.RpcFailure):
+            await self.plugin.shortcut(ACCOUNT,OTHER,APP,"Alice private")
 
     async def test_repair_beta2_disk_fingerprint_and_resume_without_recreating(self):
         plan = await self.plugin.shortcut(ACCOUNT, PROFILE, APP, "Fixture App")

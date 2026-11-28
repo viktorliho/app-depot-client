@@ -1,12 +1,12 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { callable, definePlugin, toaster } from '@decky/api';
 import { ButtonItem, ConfirmModal, PanelSection, PanelSectionRow, showModal, Spinner, TextField, ToggleField } from '@decky/ui';
-import { artwork, reconcile, steamId } from './steam.ts';
-import type { Bridge, CatalogApp } from './steam.ts';
+import { artwork, details, reconcile, steamId } from './steam.ts';
+import type { Bridge, CatalogApp, Observation } from './steam.ts';
 import { describeInstalled, removalPrompt } from './installed.ts';
 
-type Profile = { id: string; origin: string; name: string; authenticated: boolean; status: string; lastSync: number | null };
-type Status = { runtimes: string[]; windowsRuntime: string | null; profiles: Profile[]; library: string; usage: { writableInstallationsLogicalBytes: number }; version: string; coreVersion: string };
+type Profile = { username?: string; userId?:string; id: string; origin: string; name: string; authenticated: boolean; status: string; lastSync: number | null };
+type Status = { privacyPending: number; runtimes: string[]; windowsRuntime: string | null; profiles: Profile[]; library: string; usage: { writableInstallationsLogicalBytes: number }; version: string; coreVersion: string };
 type Steam = Parameters<typeof reconcile>[1];
 const environment = window as unknown as {
   SteamClient?: { Apps?: Steam; System?: { OpenInSystemBrowser?(url: string): void } };
@@ -71,12 +71,40 @@ const statusRpc = rpcMethod<[], Status>('status');
 const discover = rpcMethod<[], Candidate[]>('discover');
 const test = rpcMethod<[string, string, boolean], Probe>('test');
 const configure = rpcMethod<[string, string, boolean], string>('configure');
+type PairState={state:string;code?:string;verification?:string;profile?:string;username?:string};
+const pairStart=rpcMethod<[string,boolean],PairState>('pair_start');
+const pairStatus=rpcMethod<[],PairState>('pair_status');
+const pairCancel=rpcMethod<[],PairState>('pair_cancel');
+const passwordLogin=rpcMethod<[string,boolean,string,string],{profile:string;username:string}>('password_login');
+const logout=rpcMethod<[string],{revoked:boolean}>('logout');
+type PersonalApp={id:string;name:string;favorite:boolean;hidden:boolean;private:boolean};
+const preference=rpcMethod<[string,string,string,boolean,boolean],boolean>("preference");
+const privateLibrary = rpcMethod<[string], {user: string; apps: PersonalApp[]}>('private_library');
+const privatePlay = rpcMethod<[string,string,string], void>('private_play');
 const catalog = rpcMethod<[string, boolean], CatalogApp[]>('catalog');
 type LocalApp = { id: string; name: string; profile: string; profileName: string; origin: string;
   revision: string; states: string[]; runtimeBytes: number; downloadBytes: number; blocked: boolean };
 const localApps = rpcMethod<[], LocalApp[]>('installed');
 const uninstall = rpcMethod<[string, string, string], { removed: boolean; cleanupComplete: boolean }>('uninstall');
-const gridStates = rpcMethod<[string], { profile: string; app: string; modes: boolean[]; pending: boolean }[]>('grid_states');
+const gridStates = rpcMethod<[string], { profile: string; app: string; modes: boolean[]; pending: boolean; privacyPending: boolean }[]>('grid_states');
+const privacyCleanup = rpcMethod<[string, string, string, Observation], boolean>('privacy_cleanup');
+async function cleanPrivateBindings(id: string) {
+  for (const item of await gridStates(id)) {
+    if (!item.privacyPending) continue;
+    const appid = await rpc.binding(id, item.profile, item.app);
+    if (appid === null || account() !== id) throw new Error('Private shortcut cleanup pending ownership verification');
+    const observed = await details(steam(), appid);
+    if (account() !== id) throw new Error('Steam account changed');
+    if (await privacyCleanup(id,item.profile,item.app,observed)) {
+      const apps = steam();
+      if (!apps.SetShortcutName || account() !== id) throw new Error('Private shortcut cleanup pending');
+      if (await apps.SetShortcutName(appid,'App Depot') === false) throw new Error('Steam rejected private shortcut cleanup');
+      await wait();
+      if (account() !== id) throw new Error('Steam account changed');
+      await privacyCleanup(id,item.profile,item.app,await details(apps,appid));
+    }
+  }
+}
 const finishGrids = rpcMethod<[string, string, string], void>('finish_grids');
 const gridRoles = ['steam.grid.vertical', 'steam.grid.horizontal'] as const;
 const rpc: Bridge = {
@@ -104,8 +132,9 @@ const wait = () => new Promise<void>(resolve => setTimeout(resolve, 650));
 const refresh = (profile: string): Promise<void> => {
   if (work) return work.catch(() => {}).then(() => refresh(profile));
   work = (async () => {
-    const id = account();
     const rows = await catalog(profile, true);
+    const id = account();
+    await cleanPrivateBindings(id);
     if (account() !== id) throw new Error('Steam account changed during catalog refresh');
     const artIssues: string[] = [];
     const problems = await reconcile(rpc, steam(), account, profile, rows, wait, (app, issues) => {
@@ -117,7 +146,7 @@ const refresh = (profile: string): Promise<void> => {
     });
     reportBackground('artwork', artIssues.length ? `${artIssues.length} artwork issue(s) · ${artIssues[0]}` : '');
     reportBackground('sync', problems.length ? `${problems.length} Steam reconciliation issue(s) · ${problems[0]}` : '');
-    lastOperations = problems.length ? 'Synchronization finished with issues. See Diagnostics.' : `${rows.filter(row => !row.stale).length} Steam shortcuts reconciled`;
+    lastOperations = problems.length ? 'Synchronization finished with issues. See Diagnostics.' : `${rows.filter(row => !row.stale && row.publicShortcut).length} Steam shortcuts reconciled`;
     for (const row of rows) installed.set(`${id}/${profile}/${row.id}`, row.downloaded);
   })().finally(() => { work = undefined; });
   return work;
@@ -127,6 +156,7 @@ async function observeInstallations() {
   if (work) return;
   work = (async () => {
     const id = account();
+    await cleanPrivateBindings(id);
     const states = await gridStates(id);
     const issues: string[] = [];
     for (const profile of (await statusRpc()).profiles) {
@@ -135,7 +165,7 @@ async function observeInstallations() {
       const pendingForProfile = bindings.filter(item => item.pending);
       for (const { app } of pendingForProfile) {
         const row = rows.find(item => item.id === app);
-        if (row?.downloaded || row?.installations.some(item => ['Preparing', 'Removing'].includes(item.state))) continue;
+        if (!row?.publicShortcut || row.stale || row.downloaded || row?.installations.some(item => ['Preparing', 'Removing'].includes(item.state))) continue;
         const problems = await artwork(rpc, steam(), account, profile.id,
           { id: app, name: row?.name ?? 'App Depot', downloaded: false }, id, gridRoles);
         if (problems.length) issues.push(...problems);
@@ -152,7 +182,7 @@ async function observeInstallations() {
         const modeChanged = installed.has(key)
           ? installed.get(key) !== row.downloaded
           : bindings.find(item => item.app === row.id)?.modes.some(mode => mode !== row.downloaded);
-        if (row.stale || (!modeChanged && !artworkRetry.has(key))) continue;
+        if (!row.publicShortcut || row.stale || (!modeChanged && !artworkRetry.has(key))) continue;
         const problems = await artwork(rpc, steam(), account, profile.id, row, id);
         if (problems.length) issues.push(...problems);
         else {
@@ -171,6 +201,7 @@ async function observeInstallations() {
 function AppDepot() {
   const [status, setStatus] = useState<Status>();
   const [rows, setRows] = useState<LocalApp[]>([]);
+  const [privateRows,setPrivateRows] = useState<(PersonalApp & {profile:string;user:string})[]>([]);
   const [removal, setRemoval] = useState<{ app: LocalApp; started: number }>();
   const [elapsed, setElapsed] = useState(0);
   const removing = useRef(false);
@@ -184,6 +215,11 @@ function AppDepot() {
   const [manual, setManual] = useState(false);
   const [selected, setSelected] = useState<Candidate>();
   const [candidates, setCandidates] = useState<Candidate[]>([]);
+  const [showHidden,setShowHidden]=useState(false);
+  const [pair,setPair]=useState<PairState>({state:"idle"});
+  const [usePassword,setUsePassword]=useState(false);
+  const [username,setUsername]=useState("");
+  const [password,setPassword]=useState("");
   const [searching, setSearching] = useState(false);
   const [verified, setVerified] = useState<Record<string, string>>({});
   const [searched, setSearched] = useState(false);
@@ -193,15 +229,30 @@ function AppDepot() {
   const [message, setMessage] = useState('');
   const [busy, setBusy] = useState(false);
 
+  useEffect(()=>{
+    let active=true;
+    if (!["starting","pending"].includes(pair.state)) return;
+    const timer=setInterval(()=>{void pairStatus().then(async result=>{
+      if (!active) return;
+      setPair(result);
+      if(result.state==="authorized" && result.profile){
+        setPrivateRows([]); setRows([]);
+        setMessage("Signed in as "+result.username);
+        await refresh(result.profile); await update();
+      }
+    }).catch(()=>{if(active)setMessage("Pairing status unavailable");});},1000);
+    return ()=>{active=false;clearInterval(timer);};
+  },[pair.state]);
   async function update() {
     const info = await statusRpc();
     setStatus(info);
+    setPrivateRows(previous=>previous.filter(row=>info.profiles.some(p=>p.id===row.profile && p.userId===row.user)));
     setRows(await localApps());
   }
 
   useEffect(() => {
     backgroundListeners.add(setDiagnostics);
-    const check = () => { void update().then(() => setInventoryIssue(''), error => setInventoryIssue(diagnostic(error))); };
+    const check = () => { void update().then(() => setInventoryIssue(''), error => { setPrivateRows([]); setRows([]); setInventoryIssue(diagnostic(error)); }); };
     check();
     const timer = setInterval(check, 30_000);
     return () => { backgroundListeners.delete(setDiagnostics); clearInterval(timer); };
@@ -232,7 +283,7 @@ function AppDepot() {
     } finally {
       setRemoval(undefined);
       removing.current = false;
-      void update().then(() => setInventoryIssue(''), error => setInventoryIssue(diagnostic(error)));
+      void update().then(() => setInventoryIssue(''), error => { setPrivateRows([]); setRows([]); setInventoryIssue(diagnostic(error)); });
     }
   }
 
@@ -303,8 +354,23 @@ function AppDepot() {
           onChange={event => { setOrigin(event.target.value); setAllowHttp(false); setToken(''); setMessage(''); }} /></PanelSectionRow>
           : <PanelSectionRow>{selected?.origin}</PanelSectionRow>}
         {isHttp && <PanelSectionRow><ToggleField label="Allow unencrypted HTTP"
-          description="HTTP sends access tokens without transport encryption. Only enable this if you accept that someone on the network could read the token."
+          description="HTTP sends passwords, pairing codes and access tokens without transport encryption. Only enable this if you accept that someone on the network could read the token."
           checked={allowHttp} onChange={setAllowHttp} disabled={busy} /></PanelSectionRow>}
+        <PanelSectionRow><ButtonItem disabled={busy||!origin||(isHttp&&!allowHttp)||["starting","pending"].includes(pair.state)}
+          description="Device sessions use Secret Service, or a private owner-only credential file if unavailable."
+          onClick={()=>operation(async()=>setPair(await pairStart(origin.trim(),isHttp&&allowHttp)))}>Quick Connect</ButtonItem></PanelSectionRow>
+        {pair.state!=="idle" && <PanelSectionRow><div role="status">{pair.state==="pending"
+          ? `Open ${pair.verification} and approve code ${pair.code}` : pair.state.replaceAll("_"," ")}</div></PanelSectionRow>}
+        {["starting","pending"].includes(pair.state)&&<PanelSectionRow><ButtonItem onClick={()=>operation(async()=>setPair(await pairCancel()))}>Cancel pairing</ButtonItem></PanelSectionRow>}
+        <PanelSectionRow><ToggleField label="Sign in with password" checked={usePassword} onChange={setUsePassword}/></PanelSectionRow>
+        {usePassword&&<>
+          <PanelSectionRow><TextField label="Username" value={username} onChange={e=>setUsername(e.target.value)}/></PanelSectionRow>
+          <PanelSectionRow><TextField label="Password" bIsPassword value={password} onChange={e=>setPassword(e.target.value)}/></PanelSectionRow>
+          <PanelSectionRow><ButtonItem disabled={busy||!password||!username||!origin||(isHttp&&!allowHttp)} onClick={()=>operation(async()=>{
+            const secret=password;setPassword("");setPrivateRows([]);setRows([]);
+            const result=await passwordLogin(origin.trim(),isHttp&&allowHttp,username,secret);
+            await refresh(result.profile);setMessage("Signed in as "+result.username);
+          })}>Sign in</ButtonItem></PanelSectionRow></>}
         <PanelSectionRow><ToggleField label="Use an access token" checked={useToken} disabled={busy}
           description="Guest access includes only Public Published items. Use a token to access other items you have permission to read."
           onChange={checked => { setUseToken(checked); if (!checked) setToken(''); }} /></PanelSectionRow>
@@ -328,12 +394,34 @@ function AppDepot() {
           })}>Save and synchronize</ButtonItem></PanelSectionRow>
       </>}
       {status?.profiles.map(profile => <PanelSectionRow key={profile.id}>
-        <ButtonItem layout="below" disabled={busy} description={`${profile.origin.startsWith("http://") ? "HTTP · unencrypted · " : ""}${profile.authenticated ? "Token" : "Guest"} · ${profile.status} · ${profile.lastSync ? new Date(profile.lastSync).toLocaleString() : 'Never synchronized'}`}
+        <ButtonItem layout="below" disabled={busy} description={`${profile.origin.startsWith("http://") ? "HTTP · unencrypted · " : ""}${profile.username ?? (profile.authenticated ? "Sign-in required" : "Guest")} · ${profile.status} · ${profile.lastSync ? new Date(profile.lastSync).toLocaleString() : 'Never synchronized'}`}
           onClick={() => operation(async () => { await refresh(profile.id); setMessage(lastOperations); })}>
           Synchronize {profile.origin}
         </ButtonItem>
       </PanelSectionRow>)}
+      {status?.profiles.filter(p=>p.authenticated).map(p=><PanelSectionRow key={"logout"+p.id}><ButtonItem disabled={busy} onClick={()=>operation(async()=>{setPrivateRows([]);setRows([]); const result=await logout(p.id);setMessage(result.revoked?"Signed out. Device session revoked.":"Signed out locally.");})}>Sign out of {p.name}</ButtonItem></PanelSectionRow>)}
       {message && <PanelSectionRow><div role="status" style={{ whiteSpace: 'pre-wrap' }}>{message}</div></PanelSectionRow>}
+    </PanelSection>
+    <PanelSection title="Personal library">
+      {status?.profiles.filter(profile=>profile.authenticated).map(profile=><PanelSectionRow key={profile.id}>
+        <ButtonItem disabled={busy} onClick={()=>operation(async()=>{
+          setPrivateRows([]);
+          const result=await privateLibrary(profile.id);
+          setPrivateRows(result.apps.map(app=>({...app,profile:profile.id,user:result.user})));
+        })}>Browse authorized applications · {profile.name}</ButtonItem>
+      </PanelSectionRow>)}
+      {privateRows.some(app=>app.hidden)&&<PanelSectionRow><ToggleField label="Show hidden applications" checked={showHidden} onChange={setShowHidden}/></PanelSectionRow>}
+      {privateRows.filter(app=>showHidden||!app.hidden).sort((a,b)=>Number(b.favorite)-Number(a.favorite)).map(app=><React.Fragment key={app.id}>
+        <PanelSectionRow>{app.name}</PanelSectionRow>
+        {app.private&&<PanelSectionRow><ButtonItem disabled={busy} onClick={()=>operation(async()=>{
+          setPrivateRows([]);await privatePlay(app.profile,app.user,app.id);
+        })}>Play</ButtonItem></PanelSectionRow>}
+        {([[app.favorite?"Remove favorite":"Favorite",!app.favorite,app.hidden],[app.hidden?"Restore":"Hide",app.favorite,!app.hidden]] as const).map(([label,favorite,hidden])=>
+          <PanelSectionRow key={label}><ButtonItem disabled={busy} onClick={()=>operation(async()=>{
+            await preference(app.profile,app.user,app.id,favorite,hidden);
+            setPrivateRows(rows=>rows.map(v=>v.id===app.id?{...v,favorite,hidden}:v));
+          })}>{label}</ButtonItem></PanelSectionRow>)}
+      </React.Fragment>)}
     </PanelSection>
     <PanelSection title="Installed">
       {removal && <PanelSectionRow><div role="status" style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
@@ -368,6 +456,7 @@ function AppDepot() {
           </ButtonItem>
         : <a href={deckyReleases} target="_blank" rel="noopener noreferrer">Official GitHub Releases</a>}
       </PanelSectionRow>
+      {Boolean(status?.privacyPending) && <PanelSectionRow>{status?.privacyPending} private shortcut cleanup(s) pending Steam verification.</PanelSectionRow>}
       {diagnostics.sync && <PanelSectionRow>Steam synchronization needs attention.</PanelSectionRow>}
       {diagnostics.artwork && <PanelSectionRow>Artwork refresh deferred. App Depot will retry.</PanelSectionRow>}
       <PanelSectionRow><ToggleField label="Diagnostics" checked={showDiagnostics} onChange={setShowDiagnostics} /></PanelSectionRow>

@@ -4,7 +4,7 @@ import { artwork, reconcile, steamId } from './steam.ts';
 import type { Bridge, CatalogApp, Plan } from './steam.ts';
 
 const app = (id: string, name: string): CatalogApp =>
-  ({ id, name, stale: false, downloaded: false, installations: [] });
+  ({ id, name, stale: false, publicShortcut: true, downloaded: false, installations: [] });
 const wait = async () => {};
 
 test('Steam account parsing preserves the 32-bit account number', () => {
@@ -14,7 +14,7 @@ test('Steam account parsing preserves the 32-bit account number', () => {
 });
 
 test('create acknowledges the actual ID, rechecks, renames and leaves foreign entries out', async () => {
-  const rows = [app('one', 'Same'), app('two', 'Same')];
+  const rows = [app('one', 'Same'), app('two', 'Same'), { ...app('private', 'Private name'), publicShortcut: false }];
   const bound = new Map<string, { id: number; name: string }>();
   let number = 0x80000004;
   let adds = 0;

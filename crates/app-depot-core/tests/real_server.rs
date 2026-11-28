@@ -114,6 +114,7 @@ fn downloads_and_resumes_real_file_artifact() {
     let profile = library
         .add_profile("disposable download fixture", &url, false)
         .unwrap();
+    library.sync(&profile.id, &client).unwrap();
     let job = library
         .queue_file(
             &client,
@@ -208,6 +209,7 @@ fn downloads_and_resumes_real_tree_artifact() {
     let profile = library
         .add_profile("disposable Tree fixture", &url, false)
         .unwrap();
+    library.sync(&profile.id, &client).unwrap();
     let job = library
         .queue_tree(
             &client,
@@ -380,6 +382,7 @@ fn installs_real_standard_plan_and_reuses_downloads() {
         .add_profile("synthetic Standard fixture", &url, false)
         .unwrap()
         .id;
+    library.sync(&profile, &client).unwrap();
     let saved = library
         .resolve_plan(
             &profile,

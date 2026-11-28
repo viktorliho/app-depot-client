@@ -483,7 +483,7 @@ impl Library {
 
     pub fn next_queued_job(&self) -> Result<Option<DownloadJob>, LibraryError> {
         let id: Option<String> = self.conn.query_row(
-            "SELECT j.id FROM download_jobs j JOIN profiles p ON p.id=j.profile_id WHERE j.state='Queued' AND p.archived=0 ORDER BY j.queue_rank DESC,j.created_at,j.id LIMIT 1",
+            "SELECT j.id FROM download_jobs j JOIN profiles p ON p.id=j.profile_id LEFT JOIN catalog_identity i ON i.profile_id=j.profile_id LEFT JOIN download_owners o ON o.job_id=j.id WHERE (i.profile_id IS NULL OR (i.server_id=o.server_id AND i.principal=COALESCE(o.user_id,'guest'))) AND j.state='Queued' AND p.archived=0 ORDER BY j.queue_rank DESC,j.created_at,j.id LIMIT 1",
             [], |r| r.get(0),
         ).optional()?;
         id.map(|id| self.job(&id)).transpose()
@@ -609,6 +609,77 @@ impl Library {
             .join(&job.association_id)
             .join(digest(&job.artifact_id)?))
     }
+    pub(crate) fn download_owner(
+        client: &ApiClient,
+        caps: &crate::models::Capabilities,
+    ) -> Result<(Option<String>, Option<String>), LibraryError> {
+        let server = caps
+            .unknown
+            .get("serverId")
+            .map(|value| {
+                value
+                    .as_str()
+                    .and_then(|s| Uuid::parse_str(s).ok())
+                    .ok_or_else(|| invalid("invalid serverId"))
+            })
+            .transpose()?;
+        if client.has_bearer() {
+            let server = server
+                .ok_or_else(|| invalid("Server cannot verify authenticated download ownership"))?;
+            let me = client.verify_identity(server)?;
+            Ok((Some(server.to_string()), Some(me.user_id)))
+        } else {
+            Ok((server.map(|s| s.to_string()), None))
+        }
+    }
+
+    pub(crate) fn authorize_job(&self, id: &str, client: &ApiClient) -> Result<(), LibraryError> {
+        let owner: Option<(Option<String>, Option<String>)> = self
+            .conn
+            .query_row(
+                "SELECT server_id,user_id FROM download_owners WHERE job_id=?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let (server, user) = owner
+            .ok_or_else(|| invalid("historical job has no verified owner; staged data retained"))?;
+        if user.is_some() != client.has_bearer() {
+            return Err(invalid("sign in as the original download owner"));
+        }
+        if let Some(server) = server {
+            let server = Uuid::parse_str(&server)
+                .map_err(|_| invalid("invalid recorded Server identity"))?;
+            if let Some(user) = user {
+                client.verify_owner(
+                    server,
+                    Uuid::parse_str(&user)
+                        .map_err(|_| invalid("invalid recorded account identity"))?,
+                )?;
+            } else {
+                client.check_server(server)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn revalidate_transfer(
+        &self,
+        client: &ApiClient,
+        job: &DownloadJob,
+    ) -> Result<(), LibraryError> {
+        if client.has_bearer() {
+            let result = self
+                .check_client_epoch(&job.profile_id, client)
+                .and_then(|_| self.authorize_job(&job.id, client));
+            if result.is_err() {
+                self.conn.execute("UPDATE download_jobs SET state='Paused',auto_resume=0 WHERE id=?1 AND state IN ('Downloading','Verifying','FetchingInventory','Queued')",[&job.id])?;
+            }
+            result?;
+        }
+        Ok(())
+    }
+
     pub fn queue_file(
         &mut self,
         client: &ApiClient,
@@ -616,15 +687,18 @@ impl Library {
         release_id: &str,
         association_id: &str,
     ) -> Result<DownloadJob, LibraryError> {
+        self.require_authenticated_owner(profile_id, client)?;
         let profile = self.profile(profile_id)?;
         if profile.archived || profile.origin != client.origin() {
             return Err(invalid("active profile and client origin must match"));
         }
         Uuid::parse_str(association_id).map_err(|_| invalid("invalid Association ID"))?;
         if let Some(job) = self.active_association_job(profile_id, association_id)? {
+            self.authorize_job(&job.id, client)?;
             return Ok(job);
         }
         let caps = client.capabilities()?;
+        let (server, user) = Self::download_owner(client, &caps)?;
         if caps.api_version != "1.0.0"
             || caps.file_identity != "adfile:sha256"
             || !caps.download_ranges
@@ -655,11 +729,15 @@ impl Library {
             return Err(invalid("File Artifact exceeds supported local size"));
         }
         if let Some(id) = self.failed_source_job(profile_id, association_id, &artifact.id)? {
+            self.authorize_job(&id, client)?;
             return self.retry_job(&id);
         }
         let id = Uuid::new_v4().to_string();
         let time = now()?;
-        let tx = self.conn.transaction()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        Self::check_connection_epoch(&tx, profile_id, client)?;
         tx.execute("INSERT INTO apps(profile_id,id,metadata_json,last_seen) VALUES (?1,?2,?3,0) ON CONFLICT(profile_id,id) DO UPDATE SET metadata_json=excluded.metadata_json",params![profile_id.0,app.id,serde_json::to_string(&app)?])?;
         tx.execute("INSERT INTO releases(profile_id,id,app_id,metadata_json,last_seen) VALUES (?1,?2,?3,?4,0) ON CONFLICT(profile_id,id) DO UPDATE SET app_id=excluded.app_id,metadata_json=excluded.metadata_json",params![profile_id.0,release.id,release.app_id,serde_json::to_string(&release)?])?;
         tx.execute("INSERT INTO artifacts(profile_id,id,metadata_json,last_seen) VALUES (?1,?2,?3,0) ON CONFLICT(profile_id,id) DO UPDATE SET metadata_json=excluded.metadata_json",params![profile_id.0,artifact.id,serde_json::to_string(&artifact)?])?;
@@ -667,10 +745,15 @@ impl Library {
         if let Err(error) = tx.execute("INSERT INTO download_jobs(id,profile_id,artifact_id,association_id,state,created_at,updated_at,expected_size,queue_rank) VALUES (?1,?2,?3,?4,'Queued',?5,?5,?6,(SELECT COALESCE(MAX(queue_rank),0)+1 FROM download_jobs))",params![id,profile_id.0,artifact.id,association.id,time,size as i64]) {
             drop(tx);
             if let Some(job) = self.active_association_job(profile_id, association_id)? {
+                self.authorize_job(&job.id,client)?;
                 return Ok(job);
             }
             return Err(error.into());
         }
+        tx.execute(
+            "INSERT INTO download_owners(job_id,server_id,user_id) VALUES (?1,?2,?3)",
+            params![id, server, user],
+        )?;
         tx.commit()?;
         self.job(&id)
     }
@@ -692,6 +775,24 @@ impl Library {
             .collect::<Result<Vec<_>, _>>()?;
         ids.iter().map(|id| self.job(id)).collect()
     }
+    pub fn visible_jobs(
+        &self,
+        profile: &ServerProfileId,
+    ) -> Result<Vec<DownloadJob>, LibraryError> {
+        let jobs = self.jobs(Some(profile))?;
+        let mut visible = Vec::new();
+        for job in jobs {
+            if self.job_visible(profile, &job.id)? {
+                visible.push(job);
+            }
+        }
+        Ok(visible)
+    }
+
+    pub fn job_visible(&self, profile: &ServerProfileId, id: &str) -> Result<bool, LibraryError> {
+        Ok(self.conn.query_row("SELECT EXISTS(SELECT 1 FROM download_jobs j LEFT JOIN catalog_identity i ON i.profile_id=j.profile_id LEFT JOIN download_owners o ON o.job_id=j.id WHERE j.id=?1 AND j.profile_id=?2 AND (i.profile_id IS NULL OR (i.server_id=o.server_id AND i.principal=COALESCE(o.user_id,'guest'))))",params![id,profile.0],|r|r.get(0))?)
+    }
+
     pub fn pause_job(&mut self, id: &str) -> Result<DownloadJob, LibraryError> {
         let changed=self.conn.execute("UPDATE download_jobs SET state='Paused',auto_resume=0,updated_at=?2 WHERE id=?1 AND state IN ('Queued','FetchingInventory','Downloading','Failed')",params![id,now()?])?;
         if changed == 0 {
@@ -947,7 +1048,10 @@ impl Library {
                 self.checkpoint(id, &file, 0, &Sha256::new(), None)?;
                 return Err(invalid("SHA-256 mismatch"));
             }
-            self.transition(id, "Verifying", "Committing")?;
+            self.revalidate_transfer(client, &job)?;
+            if !self.transition(id, "Verifying", "Committing")? {
+                return Ok(());
+            }
             observer(TransferObservation {
                 phase: TransferPhase::SavingVerifiedContent,
                 network_bytes: *network_bytes,
@@ -972,6 +1076,7 @@ impl Library {
             (offset > 0).then_some(offset),
             job.etag.as_deref(),
         )?;
+        let mut last_check = std::time::Instant::now();
         let result = receive_blob(
             response,
             &mut file,
@@ -986,6 +1091,10 @@ impl Library {
             },
             |file, len, hash, etag| {
                 self.checkpoint(id, file, len, hash, etag)?;
+                if last_check.elapsed() >= Duration::from_secs(30) {
+                    self.revalidate_transfer(client, &job)?;
+                    last_check = std::time::Instant::now();
+                }
                 Ok(matches!(
                     self.job(id)?.state.as_str(),
                     "Paused" | "Cancelled"
@@ -1024,7 +1133,10 @@ impl Library {
             files_done: 1,
             files_total: 1,
         });
-        self.transition(id, "Verifying", "Committing")?;
+        self.revalidate_transfer(client, &job)?;
+        if !self.transition(id, "Verifying", "Committing")? {
+            return Ok(());
+        }
         observer(TransferObservation {
             phase: TransferPhase::SavingVerifiedContent,
             network_bytes: *network_bytes,
@@ -1064,6 +1176,8 @@ impl Library {
         if profile.archived || profile.origin != client.origin() {
             return Err(invalid("active profile and client origin must match"));
         }
+        self.check_client_epoch(&job.profile_id, client)?;
+        self.authorize_job(id, client)?;
         if job.state == "Committing" {
             self.commit_file(&job)?;
             return self.job(id);
@@ -1200,6 +1314,15 @@ impl Library {
         let mut valid = Vec::new();
         let mut issues = Vec::new();
         for (profile_id, artifact_id, association_id, relative, verified_at) in rows {
+            if let Some(profile) = profile
+                && !self.catalog_allows(
+                    profile,
+                    "associations",
+                    association_id.as_deref().unwrap_or(""),
+                )?
+            {
+                continue;
+            }
             let result = (|| -> Result<VerifiedFile, LibraryError> {
                 let association = association_id
                     .clone()
@@ -2075,6 +2198,30 @@ mod tests {
             .queue_file(&f.client, &f.profile, "release", ASSOCIATION)
             .unwrap()
     }
+    #[test]
+    fn migration_quarantines_unattributed_work_and_preserves_checkpoints() {
+        let mut f = fixture(vec![3; 2 * CHECKPOINT as usize], "normal");
+        let job = queue(&mut f);
+        let paused = f
+            .library
+            .run_file_job(&f.client, &job.id, Some(CHECKPOINT))
+            .unwrap();
+        assert!(paused.progress > 0);
+        f.library
+            .conn
+            .execute_batch("DROP TABLE download_owners; PRAGMA user_version=8")
+            .unwrap();
+        let reopened = Library::open(f.library.paths.clone()).unwrap();
+        let old = reopened.job(&job.id).unwrap();
+        assert_eq!(old.state, "Quarantined");
+        assert_eq!(old.progress, paused.progress);
+        assert!(reopened.authorize_job(&job.id, &f.client).is_err());
+        assert!(reopened.next_queued_job().unwrap().is_none());
+        let replacement = queue(&mut f);
+        assert_ne!(replacement.id, job.id);
+        assert_eq!(reopened.job(&job.id).unwrap().progress, paused.progress);
+    }
+
     #[test]
     fn queue_file_does_not_advance_catalog_sync_epoch() {
         let mut f = fixture(b"download me".to_vec(), "normal");

@@ -454,15 +454,18 @@ impl Library {
         release_id: &str,
         association_id: &str,
     ) -> Result<DownloadJob, LibraryError> {
+        self.require_authenticated_owner(profile_id, client)?;
         let profile = self.profile(profile_id)?;
         if profile.archived || profile.origin != client.origin() {
             return Err(invalid("active profile and client origin must match"));
         }
         Uuid::parse_str(association_id).map_err(|_| invalid("invalid Association ID"))?;
         if let Some(job) = self.active_association_job(profile_id, association_id)? {
+            self.authorize_job(&job.id, client)?;
             return Ok(job);
         }
         let caps = client.capabilities()?;
+        let (server, user) = Self::download_owner(client, &caps)?;
         if caps.api_version != "1.0.0"
             || caps.tree_identity != "adtree:v1:sha256"
             || caps.file_identity != "adfile:sha256"
@@ -487,11 +490,15 @@ impl Library {
             return Err(invalid("Association is not a Tree Artifact"));
         }
         if let Some(id) = self.failed_source_job(profile_id, association_id, &artifact.id)? {
+            self.authorize_job(&id, client)?;
             return self.retry_job(&id);
         }
         let id = Uuid::new_v4().to_string();
         let time = now()?;
-        let tx = self.conn.transaction()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        Self::check_connection_epoch(&tx, profile_id, client)?;
         tx.execute("INSERT INTO apps(profile_id,id,metadata_json,last_seen) VALUES (?1,?2,?3,0) ON CONFLICT(profile_id,id) DO UPDATE SET metadata_json=excluded.metadata_json",params![profile_id.0,app.id,serde_json::to_string(&app)?])?;
         tx.execute("INSERT INTO releases(profile_id,id,app_id,metadata_json,last_seen) VALUES (?1,?2,?3,?4,0) ON CONFLICT(profile_id,id) DO UPDATE SET app_id=excluded.app_id,metadata_json=excluded.metadata_json",params![profile_id.0,release.id,release.app_id,serde_json::to_string(&release)?])?;
         tx.execute("INSERT INTO artifacts(profile_id,id,metadata_json,last_seen) VALUES (?1,?2,?3,0) ON CONFLICT(profile_id,id) DO UPDATE SET metadata_json=excluded.metadata_json",params![profile_id.0,artifact.id,serde_json::to_string(&artifact)?])?;
@@ -499,10 +506,15 @@ impl Library {
         if let Err(error) = tx.execute("INSERT INTO download_jobs(id,profile_id,artifact_id,association_id,state,created_at,updated_at,expected_size,queue_rank) VALUES (?1,?2,?3,?4,'Queued',?5,?5,0,(SELECT COALESCE(MAX(queue_rank),0)+1 FROM download_jobs))",params![id,profile_id.0,artifact.id,association.id,time]) {
             drop(tx);
             if let Some(job) = self.active_association_job(profile_id, association_id)? {
+                self.authorize_job(&job.id,client)?;
                 return Ok(job);
             }
             return Err(error.into());
         }
+        tx.execute(
+            "INSERT INTO download_owners(job_id,server_id,user_id) VALUES (?1,?2,?3)",
+            params![id, server, user],
+        )?;
         tx.commit()?;
         self.job(&id)
     }
@@ -825,6 +837,7 @@ impl Library {
             drop(file);
         } else {
             let mut retries = 0;
+            let mut last_check = std::time::Instant::now();
             let mut first = Some((file, offset, hash, etag));
             loop {
                 let (mut file, offset, hash, etag) = if let Some(value) = first.take() {
@@ -860,7 +873,16 @@ impl Library {
                             pause_after: local_pause,
                             checkpoint_on_complete: *size > 64 * 1024,
                         },
-                        |f, n, h, e| self.tree_checkpoint(job_id, path, f, n, h, e),
+                        |f, n, h, e| {
+                            let stopped = self.tree_checkpoint(job_id, path, f, n, h, e)?;
+                            if !stopped
+                                && last_check.elapsed() >= std::time::Duration::from_secs(30)
+                            {
+                                self.revalidate_transfer(client, &job)?;
+                                last_check = std::time::Instant::now();
+                            }
+                            Ok(stopped)
+                        },
                         |count, received| {
                             *network_bytes = network_bytes.saturating_add(count);
                             observer(TransferObservation {
@@ -1323,6 +1345,8 @@ impl Library {
         if profile.archived || profile.origin != client.origin() {
             return Err(invalid("active profile and client origin must match"));
         }
+        self.check_client_epoch(&job.profile_id, client)?;
+        self.authorize_job(id, client)?;
         if job.state == "Committing" {
             let entries = self
                 .tree_inventory(id)?
@@ -1433,7 +1457,9 @@ impl Library {
             {
                 return Err(invalid("Tree member incomplete"));
             }
-            self.transition(id, "Downloading", "Verifying")?;
+            if !self.transition(id, "Downloading", "Verifying")? {
+                return self.job(id);
+            }
             observer(TransferObservation {
                 phase: TransferPhase::Verifying,
                 network_bytes,
@@ -1445,7 +1471,10 @@ impl Library {
             if identity(&entries)? != job.artifact_id {
                 return Err(invalid("Tree identity mismatch"));
             }
-            self.transition(id, "Verifying", "Committing")?;
+            self.revalidate_transfer(client, &job)?;
+            if !self.transition(id, "Verifying", "Committing")? {
+                return self.job(id);
+            }
             observer(TransferObservation {
                 phase: TransferPhase::PreparingLocalFiles,
                 network_bytes,
@@ -1544,6 +1573,15 @@ impl Library {
         let mut valid = Vec::new();
         let mut issues = Vec::new();
         for (profile_id, artifact_id, association_id, verified_at) in rows {
+            if let Some(profile) = profile
+                && !self.catalog_allows(
+                    profile,
+                    "associations",
+                    association_id.as_deref().unwrap_or(""),
+                )?
+            {
+                continue;
+            }
             let result = (|| -> Result<VerifiedTree, LibraryError> {
                 let association_id = association_id
                     .clone()
@@ -1645,6 +1683,8 @@ mod tests {
         .unwrap();
         tx.execute("INSERT INTO associations(profile_id,id,release_id,artifact_id,metadata_json,last_seen) VALUES (?1,?2,?3,?4,'{}',0)",params![profile.id.0,ASSOCIATION,RELEASE,artifact]).unwrap();
         tx.execute("INSERT INTO download_jobs(id,profile_id,artifact_id,association_id,state,created_at,updated_at,expected_size,inventory_json,inventory_etag) VALUES (?1,?2,?3,?4,'Committing',0,0,2,?5,'\"test\"')",params![job_id,profile.id.0,artifact,ASSOCIATION,serde_json::to_string(&entries).unwrap()]).unwrap();
+        tx.execute("INSERT INTO download_owners(job_id) VALUES (?1)", [&job_id])
+            .unwrap();
         tx.commit().unwrap();
         let job = library.job(&job_id).unwrap();
         for (digest, bytes) in [

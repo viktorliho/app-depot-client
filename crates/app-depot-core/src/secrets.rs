@@ -1,4 +1,15 @@
-//! Bearer tokens live only in native secure storage or process memory.
+//! Protected credential storage and the explicit SteamOS device-session fallback.
+
+#[cfg(target_os = "linux")]
+mod private_file;
+
+#[cfg(target_os = "linux")]
+pub fn store_steam_device_token(token: &str) -> Result<String, SecretError> {
+    match NativeSecrets.put(token) {
+        Err(SecretError::Unavailable) => private_file::put(token),
+        other => other,
+    }
+}
 
 use std::{collections::HashMap, fmt};
 use uuid::Uuid;
@@ -54,6 +65,10 @@ impl SecretStore for NativeSecrets {
         Ok(reference)
     }
     fn get(&self, reference: &str) -> Result<String, SecretError> {
+        #[cfg(target_os = "linux")]
+        if let Some(id) = reference.strip_prefix("file:") {
+            return private_file::get(id);
+        }
         if !valid_ref(reference) {
             return Err(SecretError::Invalid);
         }
@@ -80,6 +95,10 @@ impl SecretStore for NativeSecrets {
             .map_err(|_| SecretError::Unavailable)
     }
     fn delete(&mut self, reference: &str) -> Result<(), SecretError> {
+        #[cfg(target_os = "linux")]
+        if let Some(id) = reference.strip_prefix("file:") {
+            return private_file::delete(id);
+        }
         if !valid_ref(reference) {
             return Err(SecretError::Invalid);
         }

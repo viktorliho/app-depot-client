@@ -259,13 +259,23 @@ fn sigkill_during_tree_member_then_recover_and_browse_offline() {
         &["--profile", &profile, "download", "resume", &job, "--json"],
     );
     assert_eq!(final_job["state"], "Completed");
-    stop.store(true, Ordering::Relaxed);
-    server.join().unwrap();
     let trees = json(
         bin,
         &library,
         &["--profile", &profile, "download", "trees", "--json"],
     );
+    stop.store(true, Ordering::Relaxed);
+    server.join().unwrap();
+    if std::env::var_os("APP_DEPOT_TOKEN").is_some() {
+        let offline = Command::new(bin)
+            .arg("--library-data")
+            .arg(&library)
+            .args(["--profile", &profile, "download", "trees", "--json"])
+            .env_remove("APP_DEPOT_TOKEN")
+            .output()
+            .unwrap();
+        assert!(!offline.status.success() && offline.stdout.is_empty());
+    }
     assert_eq!(trees.as_array().unwrap().len(), 1);
     assert!(
         Path::new(trees[0]["path"].as_str().unwrap())

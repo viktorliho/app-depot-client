@@ -65,6 +65,9 @@ impl Library {
         profile: &ServerProfileId,
         release: &str,
     ) -> Result<Option<ReleaseInstallation>, LibraryError> {
+        if !self.catalog_allows(profile, "releases", release)? {
+            return Ok(None);
+        }
         // One query gives status a consistent SQLite snapshot across activation.
         let mut stmt=self.conn.prepare("SELECT i.id,i.app_id,i.active_generation,g.id,g.plan_id,g.state,g.last_error FROM release_installations i LEFT JOIN installation_generations g ON g.installation_id=i.id WHERE i.profile_id=?1 AND i.release_id=?2 ORDER BY g.rowid")?;
         let mut rows = stmt.query(params![profile.0, release])?;
@@ -251,6 +254,7 @@ mod coordinator {
             progress("Downloading and preparing application files");
             let _lifecycle = self.manifest_lifecycle_lock()?;
             let plan = self.load_install_plan(profile, plan_id)?;
+            self.require_catalog_entry(profile, "releases", &plan.release_id)?;
             if !self.accepts_plan_platform(profile, &plan) {
                 return Err(invalid("installation platform does not match this host"));
             }
@@ -581,6 +585,7 @@ mod coordinator {
             profile: &ServerProfileId,
             generation: &str,
         ) -> Result<(String, String, String, Plan), LibraryError> {
+            self.require_generation_access(profile, generation)?;
             canonical(generation)?;
             let (installation, plan_id, fingerprint): (String, String, String) = self.conn.query_row(
                 "SELECT i.id,g.plan_id,p.fingerprint FROM installation_generations g JOIN release_installations i ON i.id=g.installation_id JOIN installation_plans p ON p.id=g.plan_id WHERE g.id=?1 AND i.profile_id=?2 AND p.profile_id=?2 AND g.state='PrerequisitesPending' AND NOT EXISTS(SELECT 1 FROM installation_generations newer WHERE newer.installation_id=g.installation_id AND newer.rowid>g.rowid AND newer.state IN ('Preparing','PrerequisitesPending'))",
@@ -599,7 +604,8 @@ mod coordinator {
             profile: &ServerProfileId,
             plan_id: &str,
         ) -> Result<crate::installation::SavedPlan, LibraryError> {
-            self.load_install_plan(profile, plan_id)?;
+            let plan = self.load_install_plan(profile, plan_id)?;
+            self.require_catalog_entry(profile, "releases", &plan.release_id)?;
             self.saved_plans(profile)?
                 .into_iter()
                 .find(|p| p.id == plan_id)
@@ -614,6 +620,7 @@ mod coordinator {
         ) -> Result<serde_json::Value, LibraryError> {
             use serde_json::{Value, json};
             canonical(generation)?;
+            self.require_generation_access(profile, generation)?;
             // If the lifecycle lock is free, no coordinator can still be
             // recording an outcome for this generation. A surviving child may
             // nevertheless have external effects, so never infer its result.
@@ -1960,6 +1967,28 @@ mod tests {
         lib.conn.execute_batch("DROP TABLE prerequisite_attempts; DROP TABLE prerequisite_consents; PRAGMA user_version=7;").unwrap();
         drop(lib);
         let mut lib = Library::open(paths.clone()).unwrap();
+        // Migration retains the generations. They become visible after the new
+        // account catalog confirms access to this release.
+        assert!(
+            lib.release_installation(&profile, &release)
+                .unwrap()
+                .is_none()
+        );
+        assert!(lib.prerequisite_progress(&profile, &generation).is_err());
+        let server = Uuid::new_v4().to_string();
+        let user = Uuid::new_v4().to_string();
+        lib.conn
+            .execute(
+                "UPDATE catalog_identity SET server_id=?2,principal=?3 WHERE profile_id=?1",
+                params![profile.0, server, user],
+            )
+            .unwrap();
+        lib.conn
+            .execute(
+                "INSERT INTO account_catalog VALUES(?1,?2,?3,'releases',?4,?5,0,'{}',0)",
+                params![profile.0, server, user, release, app],
+            )
+            .unwrap();
         assert_eq!(
             lib.release_installation(&profile, &release)
                 .unwrap()

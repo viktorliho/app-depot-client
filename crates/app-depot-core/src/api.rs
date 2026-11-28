@@ -1,4 +1,5 @@
-//! Read-only App Depot HTTP client. Every route is from the Server OpenAPI.
+//! App Depot catalog and account HTTP APIs.
+pub mod identity;
 
 use crate::models::{
     App, Artifact, Artwork, Association, AssociationArtifact, Capabilities, DeclarationSnapshot,
@@ -68,6 +69,7 @@ fn problem_label(problem: &Option<Problem>) -> String {
 }
 
 pub struct ApiClient {
+    pub(crate) profile_epoch: Option<(crate::ServerProfileId, Option<i64>)>,
     base: Url,
     agent: ureq::Agent,
     token: Option<String>,
@@ -108,7 +110,12 @@ impl ApiClient {
             .timeout_write(Duration::from_secs(20))
             .redirects(0)
             .build();
-        Ok(Self { base, agent, token })
+        Ok(Self {
+            base,
+            agent,
+            token,
+            profile_epoch: None,
+        })
     }
 
     pub fn origin(&self) -> &str {
@@ -390,7 +397,15 @@ impl ApiClient {
     }
 
     pub fn capabilities(&self) -> Result<Capabilities, ApiError> {
-        self.get_json(&["capabilities"], None, None)
+        let url = self.url(&["capabilities"], None, None)?;
+        Self::json_response(
+            self.agent
+                .get(url.as_str())
+                .set("Accept", "application/json")
+                .call(),
+            MAX_JSON_BYTES,
+        )
+        .map(|(caps, _)| caps)
     }
 
     pub fn ensure_read_compatible(&self) -> Result<Capabilities, ApiError> {
@@ -853,6 +868,47 @@ mod tests {
 
     const CAPS: &str = r#"{"apiVersion":"1.0.0","ingestionModes":["BareFile","BareTree"],"zipMethods":["Store"],"treeIdentity":"adtree:v1:sha256","fileIdentity":"adfile:sha256","uploadRanges":true,"downloadRanges":true,"limits":{"maxPageSize":1000,"maxConcurrentRanges":8,"maxUploadBytes":18446744073709551615},"features":["serverImport"],"futureNumber":18446744073709551616}"#;
 
+    #[test]
+    fn replacement_server_never_receives_saved_credential() {
+        let original = uuid::Uuid::new_v4();
+        let replacement = uuid::Uuid::new_v4();
+        let caps = serde_json::json!({"serverId":replacement.to_string()});
+        let (url, requests, server) = server(vec![json(&caps.to_string())]);
+        let api = ApiClient::new(&url, Some("test-only-credential".into()), false).unwrap();
+        assert!(matches!(
+            api.verify_identity(original),
+            Err(ApiError::Config(_))
+        ));
+        server.join().unwrap();
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].starts_with("GET /api/v1/capabilities "));
+        assert!(!requests[0].to_lowercase().contains("authorization:"));
+    }
+
+    #[test]
+    fn different_verified_user_cannot_write_previous_users_preference() {
+        let instance = uuid::Uuid::new_v4();
+        let current = uuid::Uuid::new_v4();
+        let caps = serde_json::json!({"serverId":instance.to_string()});
+        let me = serde_json::json!({"serverId":instance.to_string(),"userId":current.to_string(),
+            "username":"reader","displayName":"Reader","session":{"kind":"personalAccessToken"}});
+        let (url, requests, server) = server(vec![json(&caps.to_string()), json(&me.to_string())]);
+        let api = ApiClient::new(&url, Some("fixture-pat".into()), false).unwrap();
+        let result = api.set_library_preference(
+            instance,
+            uuid::Uuid::new_v4(),
+            uuid::Uuid::new_v4(),
+            true,
+            false,
+        );
+        assert!(matches!(result, Err(ApiError::Config(_))));
+        server.join().unwrap();
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[1].starts_with("GET /api/v1/me "));
+    }
+
     struct Reply {
         status: u16,
         content_type: &'static str,
@@ -941,7 +997,12 @@ mod tests {
             .write_all(b"POST /fixture HTTP/1.1\r\nHost: localhost\r\nContent-Length: 7\r\n\r\n{")
             .unwrap();
         let mut byte = [0];
-        let error = stream.read(&mut byte).unwrap_err();
+        let error = loop {
+            match stream.read(&mut byte) {
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                result => break result.unwrap_err(),
+            }
+        };
         assert!(matches!(
             error.kind(),
             std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
@@ -1053,7 +1114,7 @@ mod tests {
     }
 
     #[test]
-    fn anonymous_and_bearer_requests_are_distinct() {
+    fn capability_discovery_is_anonymous_even_with_a_saved_bearer() {
         let (address, requests, handle) = server(vec![json(CAPS), json(CAPS)]);
         ApiClient::new(&address, None, false)
             .unwrap()
@@ -1067,10 +1128,7 @@ mod tests {
         let requests = requests.lock().unwrap();
         assert!(requests[0].starts_with("GET /api/v1/capabilities HTTP/1.1"));
         assert!(!requests[0].to_ascii_lowercase().contains("authorization:"));
-        assert!(
-            requests[1].contains("Authorization: Bearer test-secret")
-                || requests[1].contains("authorization: Bearer test-secret")
-        );
+        assert!(!requests[1].to_ascii_lowercase().contains("authorization:"));
     }
 
     #[test]

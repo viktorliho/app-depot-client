@@ -39,6 +39,8 @@ fn usage() -> &'static str {
      plans: --profile ID plan manifest RELEASE | list | inspect ID | resolve RELEASE PLATFORM REVISION|current SELECTIONS_JSON\n\
      install (Linux/Windows): --profile ID install PLAN_ID | install status RELEASE_ID | install verify RELEASE_ID | install uninstall RELEASE_ID --confirm | install requirements PLAN_ID | install progress GENERATION_ID | install confirm|retry GENERATION_ID FINGERPRINT SELECTED_IDS_JSON --confirm | install process GENERATION_ID CONSENT_ID --confirm\n\
      local: profile add NAME URL | profile list [--all] | profile rename ID NAME | profile move ID URL | profile remove ID --confirm\n\
+     account: account server-id | account whoami SERVER_UUID | account preferences SERVER_UUID USER_UUID | account prefer SERVER_UUID USER_UUID APP_UUID FAVORITE_BOOL HIDDEN_BOOL\n\
+     device session: --profile ID account pair | password-login (JSON username and password on stdin) | logout\n\
      credentials: profile token-set ID --token-stdin | profile token-remove ID\n\
      sync/offline: --profile ID sync | cached-apps | cached-releases APP_ID | cached-builds APP_ID | cached-declarations RELEASE_ID\n\
      download: --profile ID download start RELEASE_ID ASSOCIATION_ID [--pause-after-bytes N] | enqueue RELEASE_ID ASSOCIATION_ID | jobs | files | trees | tree-files JOB_ID | move-top JOB_ID | pause JOB_ID | resume JOB_ID | retry JOB_ID | cancel JOB_ID\n\
@@ -304,7 +306,15 @@ fn selected_library_paths(options: &Options) -> Result<LibraryPaths, CliError> {
 }
 
 fn open_library(options: &Options) -> Result<Library, CliError> {
-    Ok(Library::open(selected_library_paths(options)?)?)
+    let mut library = Library::open(selected_library_paths(options)?)?;
+    if let Some(id) = &options.profile {
+        let profile = library.profile(id)?;
+        if profile.account_id.is_some() {
+            let allow_cached = env::var_os("APP_DEPOT_TOKEN").is_none();
+            library.restore_account(&profile, selected_token(&profile)?, allow_cached)?;
+        }
+    }
+    Ok(library)
 }
 
 fn selected_token(profile: &app_depot_core::library::Profile) -> Result<Option<String>, CliError> {
@@ -314,17 +324,12 @@ fn selected_token(profile: &app_depot_core::library::Profile) -> Result<Option<S
     {
         return Ok(Some(token));
     }
-    match profile.credential_ref.as_deref() {
-        None => Ok(None),
-        Some(reference) => match NativeSecrets.get(reference) {
-            Ok(token) => Ok(Some(token)),
-            Err(SecretError::Unavailable) => {
-                eprintln!("native secure storage unavailable; trying anonymous access");
-                Ok(None)
-            }
-            Err(error) => Err(error.into()),
-        },
-    }
+    profile
+        .credential_ref
+        .as_deref()
+        .map(|reference| NativeSecrets.get(reference))
+        .transpose()
+        .map_err(Into::into)
 }
 
 fn run_profile(options: &Options) -> Result<(), CliError> {
@@ -391,6 +396,20 @@ fn run_profile(options: &Options) -> Result<(), CliError> {
             library.archive_profile(&id)?;
             println!("profile archived; cached metadata retained for offline reading");
         }
+        ("trust", 4) if options.confirm => {
+            let id = ServerProfileId(args[2].clone());
+            let profile = library.profile(&id)?;
+            let server = profile
+                .connect(None, profile.origin.starts_with("http://"))?
+                .discover_server_id()?;
+            if args[3] != server.to_string() {
+                return Err(
+                    ApiError::Config("Server identity differs from confirmation".into()).into(),
+                );
+            }
+            library.pin_server(&id, &args[3])?;
+            println!("Server identity confirmed");
+        }
         ("token-set", 3) => {
             if !options.token_stdin || io::stdin().is_terminal() {
                 return Err(ApiError::Config(
@@ -399,7 +418,7 @@ fn run_profile(options: &Options) -> Result<(), CliError> {
                 .into());
             }
             let id = ServerProfileId(args[2].clone());
-            let old = library.profile(&id)?.credential_ref;
+            let profile = library.profile(&id)?;
             let mut token = String::new();
             io::stdin()
                 .take(16_385)
@@ -409,15 +428,25 @@ fn run_profile(options: &Options) -> Result<(), CliError> {
                 return Err(SecretError::Invalid.into());
             }
             let token = token.trim_end_matches(['\r', '\n']);
+            let anon = profile.connect(None, profile.origin.starts_with("http://"))?;
+            let server = anon.discover_server_id()?;
+            ApiClient::new(
+                &profile.origin,
+                Some(token.into()),
+                profile.origin.starts_with("http://"),
+            )?
+            .verify_identity(server)?;
+            library.pin_server(&id, &server.to_string())?;
             let mut secrets = NativeSecrets;
-            if let Some(old) = old {
-                secrets.replace(&old, token)?;
-            } else {
+            {
                 let reference = secrets.put(token)?;
                 if let Err(error) = library.set_credential_ref(&id, Some(&reference)) {
                     let _ = secrets.delete(&reference);
                     return Err(error.into());
                 }
+            }
+            if let Some(old) = profile.credential_ref {
+                secrets.delete(&old)?;
             }
             println!("token stored in native secure storage for profile {}", id.0);
         }
@@ -524,7 +553,7 @@ fn run_download(options: &Options) -> Result<(), CliError> {
     library.reconcile_tree_jobs()?;
     match (args.get(1).map(String::as_str), args.len()) {
         (Some("jobs"), 2) => {
-            let jobs = library.jobs(Some(profile_id))?;
+            let jobs = library.visible_jobs(profile_id)?;
             if options.json {
                 print_json(&jobs)?;
             } else {
@@ -568,7 +597,7 @@ fn run_download(options: &Options) -> Result<(), CliError> {
         }
         (Some("tree-files"), 3) => {
             let job = library.job(&args[2])?;
-            if &job.profile_id != profile_id {
+            if &job.profile_id != profile_id || !library.job_visible(profile_id, &job.id)? {
                 return Err(LibraryError::Invalid("job belongs to another profile".into()).into());
             }
             let files = library.tree_files(&args[2])?;
@@ -589,21 +618,21 @@ fn run_download(options: &Options) -> Result<(), CliError> {
         }
         (Some("pause"), 3) => {
             let job = library.job(&args[2])?;
-            if &job.profile_id != profile_id {
+            if &job.profile_id != profile_id || !library.job_visible(profile_id, &job.id)? {
                 return Err(LibraryError::Invalid("job belongs to another profile".into()).into());
             }
             print_job(&library.pause_job(&args[2])?, options.json)
         }
         (Some("move-top"), 3) => {
             let job = library.job(&args[2])?;
-            if &job.profile_id != profile_id {
+            if &job.profile_id != profile_id || !library.job_visible(profile_id, &job.id)? {
                 return Err(LibraryError::Invalid("job belongs to another profile".into()).into());
             }
             print_job(&library.move_job_to_top(&args[2])?, options.json)
         }
         (Some("cancel"), 3) => {
             let job = library.job(&args[2])?;
-            if &job.profile_id != profile_id {
+            if &job.profile_id != profile_id || !library.job_visible(profile_id, &job.id)? {
                 return Err(LibraryError::Invalid("job belongs to another profile".into()).into());
             }
             print_job(&library.cancel_job(&args[2])?, options.json)
@@ -615,11 +644,14 @@ fn run_download(options: &Options) -> Result<(), CliError> {
                     LibraryError::Invalid("archived profile is offline-only".into()).into(),
                 );
             }
-            let client = ApiClient::new(
-                &profile.origin,
-                selected_token(&profile)?,
-                options.allow_insecure_http,
-            )?;
+            let token = selected_token(&profile)?;
+            let mut client = profile.connect(token.clone(), options.allow_insecure_http)?;
+            if token.is_some() && profile.account_id.is_none() {
+                library.sync(profile_id, &client)?;
+                client = library
+                    .profile(profile_id)?
+                    .connect(token, options.allow_insecure_http)?;
+            }
             let job = if matches!(args[1].as_str(), "start" | "enqueue") {
                 let caps = client.ensure_read_compatible()?;
                 let association = client
@@ -639,7 +671,7 @@ fn run_download(options: &Options) -> Result<(), CliError> {
                 }
             } else {
                 let job = library.job(&args[2])?;
-                if &job.profile_id != profile_id {
+                if &job.profile_id != profile_id || !library.job_visible(profile_id, &job.id)? {
                     return Err(
                         LibraryError::Invalid("job belongs to another profile".into()).into(),
                     );
@@ -692,6 +724,7 @@ fn run_launch(options: &Options) -> Result<(), CliError> {
         return Err(ApiError::Config(usage().into()).into());
     }
     let mut library = open_library(options)?;
+    library.require_catalog_entry(profile, "releases", &args[2])?;
     let candidates = library.launch_candidates(profile, &args[2])?;
     if args[1] == "list" {
         if options.json {
@@ -785,8 +818,7 @@ fn first_play_in_library(
         };
         #[cfg(not(all(feature = "decky", target_os = "linux")))]
         let token = selected_token(&profile)?;
-        let client = ApiClient::new(
-            &profile.origin,
+        let client = profile.connect(
             token,
             options.allow_insecure_http || (prepare_only && profile.origin.starts_with("http://")),
         )?;
@@ -912,6 +944,17 @@ fn run_runtime(options: &Options) -> Result<(), CliError> {
         .ok_or_else(|| ApiError::Config("runtime requires --profile ID".into()))?;
     let args = &options.positional;
     let mut library = open_library(options)?;
+    if let [_, action, id] = args.as_slice() {
+        match action.as_str() {
+            "prepare" | "repair-source" | "remove-artifact" => {
+                library.require_catalog_entry(profile, "associations", id)?
+            }
+            "remove-app" | "remove-app-complete" => {
+                library.require_catalog_entry(profile, "apps", id)?
+            }
+            _ => {}
+        }
+    }
     match (args.get(1).map(String::as_str), args.len()) {
         (Some("list"), 2) => {
             let items = library.installations(Some(profile))?;
@@ -931,7 +974,9 @@ fn run_runtime(options: &Options) -> Result<(), CliError> {
         }
         (Some("inspect"), 3) => {
             let item = library.installation(&args[2])?;
-            if &item.profile_id != profile {
+            if &item.profile_id != profile
+                || !library.catalog_allows(profile, "apps", &item.app_id)?
+            {
                 return Err(LibraryError::Invalid(
                     "installation belongs to another profile".into(),
                 )
@@ -951,7 +996,9 @@ fn run_runtime(options: &Options) -> Result<(), CliError> {
         }
         (Some("verify"), 3) => {
             let item = library.installation(&args[2])?;
-            if &item.profile_id != profile {
+            if &item.profile_id != profile
+                || !library.catalog_allows(profile, "apps", &item.app_id)?
+            {
                 return Err(LibraryError::Invalid(
                     "installation belongs to another profile".into(),
                 )
@@ -982,7 +1029,9 @@ fn run_runtime(options: &Options) -> Result<(), CliError> {
         }
         (Some("preview" | "preview-complete"), 3) => {
             let preview = library.removal_preview(&args[2], args[1] == "preview-complete")?;
-            if &preview.installation.profile_id != profile {
+            if &preview.installation.profile_id != profile
+                || !library.catalog_allows(profile, "apps", &preview.installation.app_id)?
+            {
                 return Err(LibraryError::Invalid(
                     "installation belongs to another profile".into(),
                 )
@@ -1064,7 +1113,9 @@ fn run_runtime(options: &Options) -> Result<(), CliError> {
                 );
             }
             let item = library.installation(&args[2])?;
-            if &item.profile_id != profile {
+            if &item.profile_id != profile
+                || !library.catalog_allows(profile, "apps", &item.app_id)?
+            {
                 return Err(LibraryError::Invalid(
                     "installation belongs to another profile".into(),
                 )
@@ -1194,17 +1245,17 @@ fn run_plan(options: &Options) -> Result<(), CliError> {
     let args = &options.positional;
     match args.as_slice() {
         [_, action] if action == "list" => {
-            for p in library.saved_plans(profile_id)? {
+            for p in library.visible_plans(profile_id)? {
                 if options.json { print_json(&p)?; } else { println!("{} {} {} {}", p.id, p.plan["releaseId"], p.plan["revisionId"], p.plan["platform"]); }
             }
         }
         [_, action, id] if action == "inspect" => {
-            let p = library.saved_plans(profile_id)?.into_iter().find(|p| &p.id==id).ok_or_else(|| LibraryError::Invalid("plan not found".into()))?;
+            let p = library.visible_plans(profile_id)?.into_iter().find(|p| &p.id==id).ok_or_else(|| LibraryError::Invalid("plan not found".into()))?;
             print_json(&p)?;
         }
         [_, action, release] if action == "manifest" => {
             if profile.archived { return Err(LibraryError::Invalid("archived profile is offline-only".into()).into()); }
-            let client = ApiClient::new(&profile.origin, selected_token(&profile)?, options.allow_insecure_http)?;
+            let client = profile.connect(selected_token(&profile)?, options.allow_insecure_http)?;
             let doc = client.declarations(release)?.release;
             let raw = doc.app_depot().and_then(|v| v.get("installation"));
             if options.json { print_json(&raw)?; } else {
@@ -1218,7 +1269,7 @@ fn run_plan(options: &Options) -> Result<(), CliError> {
         }
         [_, action, release, platform, revision, selections] if action == "resolve" => {
             if profile.archived { return Err(LibraryError::Invalid("archived profile is offline-only".into()).into()); }
-            let client = ApiClient::new(&profile.origin, selected_token(&profile)?, options.allow_insecure_http)?;
+            let client = profile.connect(selected_token(&profile)?, options.allow_insecure_http)?;
             let request = ResolveRequest { platform: platform.clone(), revision_id: if revision=="current" {None} else {Some(revision.clone())}, selections: serde_json::from_str(selections).map_err(|e| ApiError::Config(format!("invalid selections JSON: {e}")))? };
             let saved = library.resolve_plan(profile_id, &client, release, &request)?;
             if options.json { print_json(&saved)?; } else {
@@ -1243,6 +1294,28 @@ fn run_install(options: &Options) -> Result<(), CliError> {
         .ok_or_else(|| ApiError::Config("install requires --profile ID".into()))?;
     let mut library = open_library(options)?;
     let profile = library.profile(profile_id)?;
+    match options.positional.as_slice() {
+        [_, action, release] if matches!(action.as_str(), "status" | "verify" | "uninstall") => {
+            library.require_catalog_entry(profile_id, "releases", release)?
+        }
+        [_, action, generation, ..]
+            if matches!(
+                action.as_str(),
+                "progress" | "confirm" | "retry" | "process"
+            ) =>
+        {
+            library.require_generation_access(profile_id, generation)?
+        }
+        [_, plan] | [_, _, plan]
+            if !library
+                .visible_plans(profile_id)?
+                .iter()
+                .any(|p| &p.id == plan) =>
+        {
+            return Err(LibraryError::Invalid("plan unavailable to current account".into()).into());
+        }
+        _ => {}
+    }
     match options.positional.as_slice() {
         [_, action, plan] if action == "requirements" => {
             print_json(&library.prerequisite_requirements(profile_id, plan)?)?;
@@ -1288,11 +1361,7 @@ fn run_install(options: &Options) -> Result<(), CliError> {
             let client = if profile.archived {
                 None
             } else {
-                Some(ApiClient::new(
-                    &profile.origin,
-                    selected_token(&profile)?,
-                    options.allow_insecure_http,
-                )?)
+                Some(profile.connect(selected_token(&profile)?, options.allow_insecure_http)?)
             };
             print_json(&library.install_saved_plan(profile_id, plan_id, client.as_ref())?)?;
         }
@@ -1301,8 +1370,104 @@ fn run_install(options: &Options) -> Result<(), CliError> {
     Ok(())
 }
 
+fn device_login(
+    library: &mut Library,
+    id: &ServerProfileId,
+    action: &str,
+    frontend: &str,
+    device_name: &str,
+    store: impl FnOnce(&str) -> Result<String, SecretError>,
+) -> Result<(), CliError> {
+    use app_depot_core::api::identity::{Device, Poll};
+    use serde_json::json;
+    use std::io::Write;
+    let profile = library.profile(id)?;
+    let api = profile.connect(None, profile.origin.starts_with("http://"))?;
+    let server = api.discover_server_id()?;
+    let device = Device {
+        device_id: library.device_id(frontend)?.to_string(),
+        name: device_name,
+        client_type: frontend,
+        platform: std::env::consts::OS,
+    };
+    let (token, me) = if action == "pair" {
+        let mut pairing = api.begin_pairing(server, &device)?;
+        println!(
+            "{}",
+            json!({"code":pairing.user_code,"verification":pairing.verification_url})
+        );
+        io::stdout().flush().map_err(LibraryError::Io)?;
+        loop {
+            match api.poll_pairing(&mut pairing)? {
+                Poll::Pending(wait) => std::thread::sleep(wait),
+                Poll::Expired => return Err(ApiError::Config("pairing_expired".into()).into()),
+                Poll::Denied => return Err(ApiError::Config("pairing_denied".into()).into()),
+                Poll::Authorized { token, identity } => break (token, identity),
+            }
+        }
+    } else {
+        #[derive(serde::Deserialize)]
+        struct Login {
+            username: String,
+            password: String,
+        }
+        let input: Login = serde_json::from_reader(io::stdin().take(16385))
+            .map_err(|_| ApiError::Config("invalid_credentials".into()))?;
+        api.device_login(server, &device, &input.username, &input.password)?
+    };
+    library.pin_server(&profile.id, &server.to_string())?;
+    let reference = store(&token)?;
+    if let Err(error) = library.set_credential_ref(&profile.id, Some(&reference)) {
+        let _ = NativeSecrets.delete(&reference);
+        return Err(error.into());
+    }
+    if let Some(old) = profile.credential_ref {
+        NativeSecrets.delete(&old)?;
+    }
+    println!("{}", json!({"username":me.username,"userId":me.user_id}));
+    Ok(())
+}
+
 fn run() -> Result<(), CliError> {
     let options = parse_args()?;
+    if let [command, action] = options.positional.as_slice()
+        && command == "account"
+        && matches!(action.as_str(), "password-login" | "pair" | "logout")
+    {
+        let id = options
+            .profile
+            .as_ref()
+            .ok_or_else(|| ApiError::Config("select a connection with --profile".into()))?;
+        let mut library = Library::open(selected_library_paths(&options)?)?;
+        if action == "logout" {
+            let profile = library.profile(id)?;
+            let mut revoked = false;
+            if let Some(reference) = profile.credential_ref.as_deref() {
+                if let (Some(server), Ok(token)) =
+                    (profile.server_id()?, NativeSecrets.get(reference))
+                    && let Ok(api) =
+                        profile.connect(Some(token), profile.origin.starts_with("http://"))
+                    && let Ok(identity) = api.verify_identity(server)
+                    && matches!(
+                        identity.session,
+                        app_depot_core::api::identity::Session::Device { .. }
+                    )
+                    && let Ok(user) = identity.user_id.parse()
+                {
+                    revoked = api.end_device_session(server, user).is_ok();
+                }
+                library.set_credential_ref(id, None)?;
+                NativeSecrets.delete(reference)?;
+            } else {
+                library.set_credential_ref(id, None)?;
+            }
+            print_json(&serde_json::json!({"revoked":revoked}))?;
+            return Ok(());
+        }
+        return device_login(&mut library, id, action, "cli", "App Depot CLI", |token| {
+            NativeSecrets.put(token)
+        });
+    }
     #[cfg(all(feature = "decky", target_os = "linux"))]
     if options.positional[0] == "decky" {
         return decky::run_decky(&options);
@@ -1353,25 +1518,51 @@ fn run() -> Result<(), CliError> {
     } else {
         None
     };
-    let (server, token) = if let Some(profile_id) = &options.profile {
+    let client = if let Some(profile_id) = &options.profile {
         let profile = library.as_ref().unwrap().profile(profile_id)?;
         if profile.archived {
             return Err(LibraryError::Invalid("archived profile is offline-only".into()).into());
         }
         let token = selected_token(&profile)?;
-        (profile.origin, token)
+        profile.connect(token, options.allow_insecure_http)?
     } else {
-        (
+        ApiClient::new(
             options
                 .server
-                .clone()
+                .as_deref()
                 .ok_or_else(|| ApiError::Config(format!("server URL required\n{}", usage())))?,
             env::var("APP_DEPOT_TOKEN")
                 .ok()
                 .filter(|value| !value.is_empty()),
-        )
+            options.allow_insecure_http,
+        )?
     };
-    let client = ApiClient::new(&server, token, options.allow_insecure_http)?;
+    if options.positional[0] == "account" {
+        let invalid_uuid = |_| ApiError::Config("expected a UUID".into());
+        let invalid_flag = |_| ApiError::Config("expected true or false".into());
+        match &options.positional[1..] {
+            [cmd] if cmd == "server-id" => println!("{}", client.discover_server_id()?),
+            [cmd, server] if cmd == "whoami" => {
+                print_json(&client.verify_identity(server.parse().map_err(invalid_uuid)?)?)?
+            }
+            [cmd, server, user] if cmd == "preferences" => {
+                print_json(&client.library_preferences(
+                    server.parse().map_err(invalid_uuid)?,
+                    user.parse().map_err(invalid_uuid)?,
+                )?)?
+            }
+            [cmd, server, user, app, favorite, hidden] if cmd == "prefer" => client
+                .set_library_preference(
+                    server.parse().map_err(invalid_uuid)?,
+                    user.parse().map_err(invalid_uuid)?,
+                    app.parse().map_err(invalid_uuid)?,
+                    favorite.parse().map_err(invalid_flag)?,
+                    hidden.parse().map_err(invalid_flag)?,
+                )?,
+            _ => return Err(ApiError::Config(usage().into()).into()),
+        }
+        return Ok(());
+    }
     if options.positional[0] == "sync" && options.positional.len() == 1 {
         let id = options
             .profile

@@ -55,6 +55,8 @@ pub struct ReleaseView {
 
 #[derive(Clone)]
 pub struct AppView {
+    pub preference: (bool, bool),
+    pub user: Option<String>,
     pub app: App,
     pub releases: Vec<ReleaseView>,
     pub stale: bool,
@@ -84,6 +86,13 @@ pub struct Snapshot {
 
 #[derive(Clone)]
 pub enum Command {
+    Preference {
+        profile: ServerProfileId,
+        user: String,
+        app: String,
+        favorite: bool,
+        hidden: bool,
+    },
     ResolveManifest {
         platform: String,
         request: u64,
@@ -120,6 +129,9 @@ pub enum Command {
     Refresh(Option<ServerProfileId>),
     Sync(ServerProfileId),
     Connect {
+        existing: Option<ServerProfileId>,
+        pair: bool,
+        password: Option<(String, String)>,
         name: String,
         url: String,
         allow_http: bool,
@@ -362,6 +374,10 @@ pub enum Event {
         profile: ServerProfileId,
         message: String,
     },
+    Pairing {
+        attempt: u64,
+        message: String,
+    },
     ConnectionResult {
         connected: bool,
         needs_token: bool,
@@ -381,13 +397,14 @@ enum Background {
         rate_limited: bool,
     },
     Connected {
+        existing: Option<ServerProfileId>,
         attempt: u64,
         name: String,
         url: String,
         allow_http: bool,
         token: Option<String>,
         persist: bool,
-        result: Result<(), app_depot_core::api::ApiError>,
+        result: Result<String, app_depot_core::api::ApiError>,
     },
 }
 
@@ -598,7 +615,7 @@ fn send_jobs(
     tx: &Sender<Event>,
     ctx: &egui::Context,
 ) -> Result<(), String> {
-    let jobs = lib.jobs(None).map_err(|e| e.to_string())?;
+    let jobs = lib.visible_jobs(profile).map_err(|e| e.to_string())?;
     let context = if with_context {
         let mut context = HashMap::new();
         for job in &jobs {
@@ -635,12 +652,9 @@ fn client(profile: &Profile, memory: &HashMap<String, String>) -> Result<ApiClie
             .transpose()
             .map_err(|e| e.to_string())?,
     };
-    ApiClient::new(
-        &profile.origin,
-        token,
-        profile.origin.starts_with("http://"),
-    )
-    .map_err(|e| e.to_string())
+    profile
+        .connect(token, profile.origin.starts_with("http://"))
+        .map_err(|e| e.to_string())
 }
 
 pub(crate) fn snapshot(
@@ -654,7 +668,9 @@ pub(crate) fn snapshot(
         library_content: lib.paths.content.clone(),
         ..Snapshot::default()
     };
-    result.jobs = lib.jobs(None).map_err(|e| e.to_string())?;
+    if let Some(id) = selected {
+        result.jobs = lib.visible_jobs(id).map_err(|e| e.to_string())?;
+    }
     for job in &result.jobs {
         if let Some(context) = lib
             .display_context_for_association(&job.profile_id, &job.association_id)
@@ -729,6 +745,13 @@ pub(crate) fn snapshot(
                 });
             }
             result.apps.push(AppView {
+                preference: lib
+                    .preference(id, &row.value.id)
+                    .map_err(|e| e.to_string())?,
+                user: lib
+                    .personal_owner(id)
+                    .map_err(|e| e.to_string())?
+                    .map(|(_, user)| user),
                 app: row.value,
                 releases,
                 stale: row.stale,
@@ -742,7 +765,7 @@ pub(crate) fn snapshot(
         result.trees = trees;
         result.local_issues.extend(tree_issues);
 
-        for plan in lib.saved_plans(id).map_err(|e| e.to_string())? {
+        for plan in lib.visible_plans(id).map_err(|e| e.to_string())? {
             result.plans.insert(plan.id.clone(), Arc::new(plan));
         }
         let releases: HashSet<_> = result
@@ -820,6 +843,21 @@ fn operation(
 ) -> Result<bool, String> {
     if WINDOWS_INSTALL_ONLY && cmd.blocked_on_windows() {
         return Err(WINDOWS_INSTALL_NOTICE.into());
+    }
+    match &cmd {
+        Command::Pause(id)
+        | Command::Resume(id)
+        | Command::Cancel(id)
+        | Command::Retry(id)
+        | Command::MoveToTop(id)
+        | Command::TreeFiles(id)
+            if !selected
+                .as_ref()
+                .is_some_and(|p| lib.job_visible(p, id).unwrap_or(false)) =>
+        {
+            return Err("Download unavailable for the selected account".into());
+        }
+        _ => {}
     }
     let jobs_only = matches!(
         &cmd,
@@ -1069,7 +1107,26 @@ fn operation(
         }
 
         Command::Refresh(id) => {
-            *selected = id;
+            *selected = id.clone();
+            if let Some(id) = id {
+                let p = lib.profile(&id).map_err(|e| e.to_string())?;
+                if p.account_id.is_some() {
+                    let token = match memory.get(&id.0) {
+                        Some(t) => Some(t.clone()),
+                        None => p
+                            .credential_ref
+                            .as_deref()
+                            .map(|r| NativeSecrets.get(r))
+                            .transpose()
+                            .map_err(|e| {
+                                let _ = lib.lock_profile_account(&id);
+                                e.to_string()
+                            })?,
+                    };
+                    lib.restore_account(&p, token, !memory.contains_key(&id.0))
+                        .map_err(|e| e.to_string())?;
+                }
+            }
         }
         Command::RenameProfile { id, name } => {
             lib.rename_profile(&id, &name).map_err(|e| e.to_string())?
@@ -1105,17 +1162,41 @@ fn operation(
                 ),
             );
         }
+        Command::Preference {
+            profile,
+            user,
+            app,
+            favorite,
+            hidden,
+        } => {
+            let p = lib.profile(&profile).map_err(|e| e.to_string())?;
+            lib.update_preference(
+                &profile,
+                &client(&p, memory)?,
+                &user,
+                &app,
+                favorite,
+                hidden,
+            )
+            .map_err(|e| e.to_string())?;
+        }
         Command::SetToken { id, token, persist } => {
             let profile = lib.profile(&id).map_err(|e| e.to_string())?;
             if profile.archived {
                 return Err("cannot edit archived profile".into());
             }
-            let candidate = ApiClient::new(
-                &profile.origin,
-                Some(token.clone()),
-                profile.origin.starts_with("http://"),
-            )
-            .map_err(|e| e.to_string())?;
+            let allow_http = profile.origin.starts_with("http://");
+            let instance = profile
+                .connect(None, allow_http)
+                .and_then(|api| api.discover_server_id())
+                .map_err(|e| e.to_string())?;
+            let candidate = ApiClient::new(&profile.origin, Some(token.clone()), allow_http)
+                .map_err(|e| e.to_string())?;
+            candidate
+                .verify_identity(instance)
+                .map_err(|e| e.to_string())?;
+            lib.pin_server(&id, &instance.to_string())
+                .map_err(|e| e.to_string())?;
             let caps = candidate
                 .ensure_read_compatible()
                 .map_err(|e| e.to_string())?;
@@ -1124,16 +1205,13 @@ fn operation(
                 .map_err(|e| e.to_string())?;
             if persist {
                 let mut secrets = NativeSecrets;
-                if let Some(reference) = profile.credential_ref {
-                    secrets
-                        .replace(&reference, &token)
-                        .map_err(|e| format!("Secure storage is unavailable: {e}. Choose session-only access or restore the credential service."))?;
-                } else {
-                    let reference = secrets.put(&token).map_err(|e| format!("Secure storage is unavailable: {e}. Choose session-only access or restore the credential service."))?;
-                    if let Err(e) = lib.set_credential_ref(&id, Some(&reference)) {
-                        let _ = secrets.delete(&reference);
-                        return Err(e.to_string());
-                    }
+                let reference = secrets.put(&token).map_err(|e| e.to_string())?;
+                if let Err(e) = lib.set_credential_ref(&id, Some(&reference)) {
+                    let _ = secrets.delete(&reference);
+                    return Err(e.to_string());
+                }
+                if let Some(old) = profile.credential_ref {
+                    secrets.delete(&old).map_err(|e| e.to_string())?;
                 }
                 memory.remove(&id.0);
                 send(
@@ -1142,12 +1220,7 @@ fn operation(
                     Event::Notice("Token saved in native secure storage".into()),
                 );
             } else {
-                ApiClient::new(
-                    &profile.origin,
-                    Some(token.clone()),
-                    profile.origin.starts_with("http://"),
-                )
-                .map_err(|e| e.to_string())?;
+                lib.lock_profile_account(&id).map_err(|e| e.to_string())?;
                 memory.insert(id.0.clone(), token);
                 send(
                     tx,
@@ -1158,14 +1231,20 @@ fn operation(
         }
         Command::RemoveToken(id) => {
             let profile = lib.profile(&id).map_err(|e| e.to_string())?;
+            if let Ok(api) = client(&profile, memory)
+                && let (Ok(Some(server)), Some(user)) = (profile.server_id(), &profile.account_id)
+                && let Ok(user) = user.parse()
+            {
+                let _ = api.end_device_session(server, user);
+            }
+            lib.set_credential_ref(&id, None)
+                .map_err(|e| e.to_string())?;
+            memory.remove(&id.0);
             if let Some(reference) = profile.credential_ref {
                 NativeSecrets
                     .delete(&reference)
                     .map_err(|e| e.to_string())?;
-                lib.set_credential_ref(&id, None)
-                    .map_err(|e| e.to_string())?;
             }
-            memory.remove(&id.0);
             send(tx, ctx, Event::Notice("Profile token removed".into()));
         }
         Command::Sync(_) | Command::Connect { .. } | Command::CancelConnect(_) => {
@@ -1891,6 +1970,7 @@ fn run(
                     }
                 }
                 Background::Connected {
+                    existing,
                     attempt,
                     name,
                     url,
@@ -1906,7 +1986,7 @@ fn run(
                     }
                     pending_connect = None;
                     match result {
-                        Ok(()) => {
+                        Ok(server_id) => {
                             let credential_requested = token.is_some();
                             let created = (|| -> Result<Profile, String> {
                                 let reference = if persist {
@@ -1919,7 +1999,11 @@ fn run(
                                 } else {
                                     None
                                 };
-                                let profile = match lib.add_profile(&name, &url, allow_http) {
+                                let profile = match existing {
+                                    Some(id) => lib.profile(&id),
+                                    None => lib.add_profile(&name, &url, allow_http),
+                                };
+                                let profile = match profile {
                                     Ok(profile) => profile,
                                     Err(error) => {
                                         if let Some(reference) = reference {
@@ -1928,10 +2012,15 @@ fn run(
                                         return Err(error.to_string());
                                     }
                                 };
-                                if let Some(reference) = reference {
-                                    lib.set_credential_ref(&profile.id, Some(&reference))
-                                        .map_err(|e| e.to_string())?;
-                                } else if let Some(token) = token {
+                                lib.pin_server(&profile.id, &server_id)
+                                    .map_err(|e| e.to_string())?;
+                                lib.set_credential_ref(&profile.id, reference.as_deref())
+                                    .map_err(|e| e.to_string())?;
+                                memory.remove(&profile.id.0);
+                                if let Some(old) = profile.credential_ref {
+                                    NativeSecrets.delete(&old).map_err(|e| e.to_string())?;
+                                }
+                                if !persist && let Some(token) = token {
                                     memory.insert(profile.id.0.clone(), token);
                                 }
                                 lib.profile(&profile.id).map_err(|e| e.to_string())
@@ -2051,25 +2140,96 @@ fn run(
         }
         match rx.recv_timeout(Duration::from_millis(250)) {
             Ok(Command::Connect {
+                existing,
                 name,
                 url,
                 allow_http,
-                token,
+                mut token,
+                password,
+                pair,
                 persist,
                 attempt,
             }) => {
                 pending_connect = Some(attempt);
                 let out = background_tx.clone();
+                let ui = tx.clone();
+                let context = ctx.clone();
+                let cancel = cancelled_connect.clone();
+                let target = existing
+                    .as_ref()
+                    .map(|id| lib.profile(id).map_err(|e| e.to_string()))
+                    .transpose();
+                let device_id = lib
+                    .device_id("desktop")
+                    .map(|id| id.to_string())
+                    .map_err(|e| e.to_string());
                 thread::spawn(move || {
-                    let result = ApiClient::new(&url, token.clone(), allow_http).and_then(|api| {
+                    use app_depot_core::api::{
+                        ApiError,
+                        identity::{Device, Poll},
+                    };
+                    let result = (|| {
+                        let anon = ApiClient::new(&url, None, allow_http)?;
+                        let server = anon.discover_server_id()?;
+                        if let Some(profile) = target.map_err(ApiError::Config)?
+                            && (profile.origin != anon.origin()
+                                || profile.server_id()?.is_some_and(|saved| saved != server))
+                        {
+                            return Err(ApiError::Config("Server identity changed. Add a new connection to approve this instance.".into()));
+                        }
+                        let device = Device {
+                            device_id: device_id.map_err(ApiError::Config)?,
+                            name: "App Depot Desktop",
+                            client_type: "desktop",
+                            platform: std::env::consts::OS,
+                        };
+                        if let Some((username, password)) = password {
+                            token =
+                                Some(anon.device_login(server, &device, &username, &password)?.0);
+                        } else if pair {
+                            let mut pairing = anon.begin_pairing(server, &device)?;
+                            send(
+                                &ui,
+                                &context,
+                                Event::Pairing {
+                                    attempt,
+                                    message: format!(
+                                        "Open {} and approve code {}",
+                                        pairing.verification_url, pairing.user_code
+                                    ),
+                                },
+                            );
+                            loop {
+                                if cancel.load(Ordering::SeqCst) == attempt {
+                                    return Err(ApiError::Config("Pairing cancelled".into()));
+                                }
+                                match anon.poll_pairing(&mut pairing)? {
+                                    Poll::Pending(wait) => {
+                                        thread::sleep(wait.min(Duration::from_secs(1)))
+                                    }
+                                    Poll::Expired => {
+                                        return Err(ApiError::Config("Pairing expired".into()));
+                                    }
+                                    Poll::Denied => {
+                                        return Err(ApiError::Config("Pairing denied".into()));
+                                    }
+                                    Poll::Authorized { token: issued, .. } => {
+                                        token = Some(issued);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        let api = ApiClient::new(&url, token.clone(), allow_http)?;
+                        if token.is_some() {
+                            api.verify_identity(server)?;
+                        }
                         let caps = api.ensure_read_compatible()?;
-                        api.list_apps(
-                            caps.page_size()
-                                .map_err(app_depot_core::api::ApiError::Incompatible)?,
-                        )?;
-                        Ok(())
-                    });
+                        api.list_apps(caps.page_size().map_err(ApiError::Incompatible)?)?;
+                        Ok(server.to_string())
+                    })();
                     let _ = out.send(Background::Connected {
+                        existing,
                         attempt,
                         name,
                         url,

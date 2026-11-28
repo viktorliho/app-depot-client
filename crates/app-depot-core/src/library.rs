@@ -13,7 +13,7 @@ use std::{
 };
 use uuid::Uuid;
 
-const SCHEMA_VERSION: i64 = 8;
+const SCHEMA_VERSION: i64 = 9;
 const MARKER: &str = ".app-depot-library-id";
 
 #[derive(Debug)]
@@ -99,6 +99,11 @@ impl LibraryPaths {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Profile {
+    #[serde(skip)]
+    pub(crate) epoch: Option<i64>,
+    pub account_id: Option<String>,
+    pub account_name: Option<String>,
+    pinned_server: Option<String>,
     pub id: ServerProfileId,
     pub name: String,
     pub origin: String,
@@ -110,6 +115,48 @@ pub struct Profile {
     pub connection_status: String,
     pub compatibility_issues: Vec<String>,
     pub archived: bool,
+}
+
+impl Profile {
+    /// Older snapshots may predate Server identity discovery.
+    pub fn server_id(&self) -> Result<Option<Uuid>, crate::api::ApiError> {
+        if let Some(server) = &self.pinned_server {
+            return Uuid::parse_str(server).map(Some).map_err(|_| {
+                crate::api::ApiError::Protocol("invalid pinned Server identity".into())
+            });
+        }
+        self.capabilities
+            .as_ref()
+            .and_then(|c| c.unknown.get("serverId"))
+            .map(|value| {
+                value
+                    .as_str()
+                    .and_then(|v| Uuid::parse_str(v).ok())
+                    .ok_or_else(|| {
+                        crate::api::ApiError::Protocol("invalid saved Server identity".into())
+                    })
+            })
+            .transpose()
+    }
+
+    pub fn connect(
+        &self,
+        token: Option<String>,
+        allow_http: bool,
+    ) -> Result<ApiClient, crate::api::ApiError> {
+        if token.is_some() && self.credential_ref.is_some() && self.server_id()?.is_none() {
+            return Err(crate::api::ApiError::Config(
+                "Confirm this legacy profile's Server identity before using its saved credential"
+                    .into(),
+            ));
+        }
+        let mut client = ApiClient::new(&self.origin, token, allow_http)?;
+        client.profile_epoch = Some((self.id.clone(), self.epoch));
+        if let Some(expected) = self.server_id()? {
+            client.check_server(expected)?;
+        }
+        Ok(client)
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -435,7 +482,12 @@ impl Library {
             conn.execute_batch(MIGRATE_V5)?;
         } else if version == 4 {
             conn.execute_batch(MIGRATE_V5)?;
-        } else if version != 5 && version != 6 && version != 7 && version != SCHEMA_VERSION {
+        } else if version != 5
+            && version != 6
+            && version != 7
+            && version != 8
+            && version != SCHEMA_VERSION
+        {
             return Err(invalid("library schema migration is required"));
         }
         if version < 6 {
@@ -446,6 +498,9 @@ impl Library {
         }
         if version < 8 {
             conn.execute_batch(MIGRATE_V8)?;
+        }
+        if version < 9 {
+            conn.execute_batch(MIGRATE_V9)?;
         }
         conn.execute_batch("CREATE TABLE IF NOT EXISTS release_history_order(profile_id TEXT NOT NULL, release_id TEXT NOT NULL, position INTEGER NOT NULL, PRIMARY KEY(profile_id,release_id), FOREIGN KEY(profile_id,release_id) REFERENCES releases(profile_id,id) ON DELETE CASCADE)")?;
         #[cfg(windows)]
@@ -489,6 +544,24 @@ impl Library {
         Ok(library)
     }
 
+    /// Each frontend creates its own device sessions, even when sharing a library.
+    pub fn device_id(&self, frontend: &str) -> Result<Uuid, LibraryError> {
+        if !matches!(frontend, "desktop" | "cli" | "decky") {
+            return Err(invalid("unknown device client type"));
+        }
+        let key = format!("device-id/{frontend}");
+        self.conn.execute(
+            "INSERT INTO library_meta(key,value) VALUES(?1,?2) ON CONFLICT(key) DO NOTHING",
+            params![key, Uuid::new_v4().to_string()],
+        )?;
+        let id: String =
+            self.conn
+                .query_row("SELECT value FROM library_meta WHERE key=?1", [key], |r| {
+                    r.get(0)
+                })?;
+        Uuid::parse_str(&id).map_err(|_| invalid("invalid saved device identity"))
+    }
+
     pub fn add_profile(
         &mut self,
         name: &str,
@@ -509,6 +582,10 @@ impl Library {
             Ok((row.get::<_,String>(0)?, row.get::<_,String>(1)?, row.get::<_,String>(2)?, row.get::<_,Option<String>>(3)?, row.get::<_,Option<i64>>(4)?, row.get::<_,Option<i64>>(5)?, row.get::<_,Option<String>>(6)?, row.get::<_,String>(7)?, row.get::<_,String>(8)?, row.get::<_,bool>(9)?))
         }).optional()?.ok_or_else(|| invalid("profile not found"))?;
         Ok(Profile {
+            pinned_server:self.conn.query_row("SELECT server_id FROM catalog_identity WHERE profile_id=?1",[&id.0],|r|r.get(0)).optional()?.flatten(),
+            account_name:self.conn.query_row("SELECT a.name FROM account_names a JOIN catalog_identity USING(server_id,principal) WHERE profile_id=?1",[&id.0],|r|r.get(0)).optional()?,
+            epoch: self.catalog_epoch(id)?,
+            account_id: self.personal_owner(id)?.map(|(_, user)| user),
             id: id.clone(),
             name: raw.0,
             origin: raw.1,
@@ -633,12 +710,110 @@ impl Library {
         Ok(())
     }
 
+    pub fn pin_server(&self, id: &ServerProfileId, expected: &str) -> Result<(), LibraryError> {
+        let expected = Uuid::parse_str(expected).map_err(|_| invalid("invalid Server identity"))?;
+        let profile = self.profile(id)?;
+        if profile
+            .server_id()?
+            .is_some_and(|server| server != expected)
+        {
+            return Err(invalid(
+                "Server identity changed; create a separate connection",
+            ));
+        }
+        if self.conn.execute("INSERT INTO catalog_identity(profile_id,server_id) VALUES(?1,?2) ON CONFLICT(profile_id) DO UPDATE SET server_id=excluded.server_id WHERE catalog_identity.server_id IS NULL OR catalog_identity.server_id=excluded.server_id",params![id.0,expected.to_string()])?!=1 {
+            return Err(invalid("Server identity changed during confirmation"));
+        }
+        Ok(())
+    }
+
+    fn lock_account(
+        tx: &rusqlite::Transaction<'_>,
+        id: &ServerProfileId,
+    ) -> Result<(), LibraryError> {
+        tx.execute("INSERT INTO catalog_identity(profile_id,epoch) VALUES(?1,1) ON CONFLICT(profile_id) DO UPDATE SET principal=NULL,epoch=epoch+1",[&id.0])?;
+        tx.execute("UPDATE download_jobs SET state='Paused',auto_resume=0 WHERE profile_id=?1 AND state IN ('Queued','Downloading','FetchingInventory','Verifying','Paused')",[&id.0])?;
+        Ok(())
+    }
+
+    /// Revalidate a restored account before exposing its personal view. Transient
+    /// outages may use an already-bound native credential for offline browsing.
+    pub fn restore_account(
+        &mut self,
+        profile: &Profile,
+        token: Option<String>,
+        allow_cached: bool,
+    ) -> Result<(), LibraryError> {
+        let Some(user) = &profile.account_id else {
+            return Ok(());
+        };
+        let expected = profile
+            .server_id()?
+            .ok_or_else(|| invalid("profile has no verified Server identity"))?;
+        let user = Uuid::parse_str(user).map_err(|_| invalid("invalid saved account identity"))?;
+        let result = match token {
+            Some(token) => ApiClient::new(
+                &profile.origin,
+                Some(token),
+                profile.origin.starts_with("http://"),
+            )?
+            .verify_owner(expected, user)
+            .map(|_| ()),
+            None => Err(crate::api::ApiError::Authentication(None)),
+        };
+        match result {
+            Ok(()) => Ok(()),
+            Err(crate::api::ApiError::Transport(_))
+                if allow_cached && profile.credential_ref.is_some() =>
+            {
+                Ok(())
+            }
+            Err(e) => {
+                if !matches!(
+                    e,
+                    crate::api::ApiError::Transport(_)
+                        | crate::api::ApiError::Http {
+                            status: 429 | 500..=599,
+                            ..
+                        }
+                ) {
+                    self.lock_matching_account(&profile.id, profile.epoch)?;
+                }
+                Err(e.into())
+            }
+        }
+    }
+
+    fn lock_matching_account(
+        &mut self,
+        id: &ServerProfileId,
+        expected: Option<i64>,
+    ) -> Result<(), LibraryError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if Self::connection_epoch(&tx, id)? == expected {
+            Self::lock_account(&tx, id)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn lock_profile_account(&mut self, id: &ServerProfileId) -> Result<(), LibraryError> {
+        let tx = self.conn.transaction()?;
+        Self::lock_account(&tx, id)?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn set_credential_ref(
         &mut self,
         id: &ServerProfileId,
         reference: Option<&str>,
     ) -> Result<(), LibraryError> {
-        if reference.is_some_and(|reference| Uuid::parse_str(reference).is_err()) {
+        if reference.is_some_and(|reference| {
+            Uuid::parse_str(reference.strip_prefix("file:").unwrap_or(reference)).is_err()
+        }) {
             return Err(invalid("credential reference must be a generated UUID"));
         }
         let mode = if reference.is_some() {
@@ -646,13 +821,16 @@ impl Library {
         } else {
             "anonymous"
         };
-        if self.conn.execute(
+        let tx = self.conn.transaction()?;
+        if tx.execute(
             "UPDATE profiles SET auth_mode=?2,credential_ref=?3 WHERE id=?1 AND archived=0",
             params![id.0, mode, reference],
         )? == 0
         {
             return Err(invalid("active profile not found"));
         }
+        Self::lock_account(&tx, id)?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -672,6 +850,169 @@ impl Library {
             current.last_connection
         };
         self.conn.execute("UPDATE profiles SET capabilities_json=COALESCE(?2,capabilities_json),last_connection=?3,connection_status=?4,compatibility_json=?5 WHERE id=?1", params![id.0,caps.map(serde_json::to_string).transpose()?,timestamp,status,serde_json::to_string(&issues)?])?;
+        Ok(())
+    }
+
+    pub(crate) fn check_client_epoch(
+        &self,
+        id: &ServerProfileId,
+        client: &ApiClient,
+    ) -> Result<(), LibraryError> {
+        Self::check_connection_epoch(&self.conn, id, client)
+    }
+
+    pub(crate) fn check_connection_epoch(
+        conn: &rusqlite::Connection,
+        id: &ServerProfileId,
+        client: &ApiClient,
+    ) -> Result<(), LibraryError> {
+        if let Some((bound, epoch)) = &client.profile_epoch
+            && (bound != id || *epoch != Self::connection_epoch(conn, id)?)
+        {
+            return Err(invalid("session changed; reopen the connection"));
+        }
+        Ok(())
+    }
+
+    fn catalog_epoch(&self, id: &ServerProfileId) -> Result<Option<i64>, LibraryError> {
+        Self::connection_epoch(&self.conn, id)
+    }
+
+    fn connection_epoch(
+        conn: &rusqlite::Connection,
+        id: &ServerProfileId,
+    ) -> Result<Option<i64>, LibraryError> {
+        Ok(conn
+            .query_row(
+                "SELECT epoch FROM catalog_identity WHERE profile_id=?1",
+                [&id.0],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    fn scoped_cache<T: DeserializeOwned>(
+        &self,
+        id: &ServerProfileId,
+        kind: &str,
+        parent: Option<&str>,
+        key: Option<&str>,
+    ) -> Result<Option<Vec<Cached<T>>>, LibraryError> {
+        if self.catalog_epoch(id)?.is_none() {
+            return Ok(None);
+        }
+        let mut stmt=self.conn.prepare("SELECT c.metadata_json,c.last_seen FROM account_catalog c JOIN catalog_identity i USING(profile_id,server_id,principal) WHERE profile_id=?1 AND kind=?2 AND (?3 IS NULL OR parent=?3) AND (?4 IS NULL OR id=?4) ORDER BY position,id")?;
+        let mut rows = stmt.query(params![id.0, kind, parent, key])?;
+        let mut result = Vec::new();
+        while let Some(row) = rows.next()? {
+            let seen = row.get(1)?;
+            result.push(Cached {
+                profile_id: id.clone(),
+                value: serde_json::from_str(&row.get::<_, String>(0)?)?,
+                last_seen: seen,
+                last_sync: Some(seen),
+                stale: false,
+                source: "cache",
+            });
+        }
+        Ok(Some(result))
+    }
+
+    pub fn catalog_allows(
+        &self,
+        profile: &ServerProfileId,
+        kind: &str,
+        id: &str,
+    ) -> Result<bool, LibraryError> {
+        Ok(self.conn.query_row("SELECT NOT EXISTS(SELECT 1 FROM catalog_identity WHERE profile_id=?1) OR EXISTS(SELECT 1 FROM account_catalog JOIN catalog_identity USING(profile_id,server_id,principal) WHERE profile_id=?1 AND kind=?2 AND id=?3)",params![profile.0,kind,id],|r|r.get(0))?)
+    }
+
+    pub(crate) fn require_authenticated_owner(
+        &self,
+        id: &ServerProfileId,
+        client: &ApiClient,
+    ) -> Result<(), LibraryError> {
+        self.check_client_epoch(id, client)?;
+        if client.has_bearer() {
+            let (server, user) = self.personal_owner(id)?.ok_or_else(|| {
+                invalid("synchronize the authenticated catalog before saving account data")
+            })?;
+            client.verify_owner(
+                Uuid::parse_str(&server).map_err(|_| invalid("invalid Server identity"))?,
+                Uuid::parse_str(&user).map_err(|_| invalid("invalid account identity"))?,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Used for privacy cleanup of an existing external binding, including before
+    /// an identity can be restored after migration. Returns no catalog metadata.
+    pub fn last_known_public(&self, id: &ServerProfileId, app: &str) -> Result<bool, LibraryError> {
+        Ok(self.conn.query_row("SELECT EXISTS(SELECT 1 FROM apps WHERE profile_id=?1 AND id=?2 AND json_extract(metadata_json,'$.visibility')='Public' AND json_extract(metadata_json,'$.state')='Published')",params![id.0,app],|r|r.get(0))?)
+    }
+
+    pub fn require_catalog_entry(
+        &self,
+        profile: &ServerProfileId,
+        kind: &str,
+        id: &str,
+    ) -> Result<(), LibraryError> {
+        if self.catalog_allows(profile, kind, id)? {
+            Ok(())
+        } else {
+            Err(invalid("item unavailable to current account"))
+        }
+    }
+
+    pub fn require_generation_access(
+        &self,
+        profile: &ServerProfileId,
+        generation: &str,
+    ) -> Result<(), LibraryError> {
+        let release: String = self.conn.query_row("SELECT r.release_id FROM installation_generations g JOIN release_installations r ON r.id=g.installation_id WHERE g.id=?1 AND r.profile_id=?2",params![generation,profile.0],|r|r.get(0))?;
+        self.require_catalog_entry(profile, "releases", &release)
+    }
+
+    pub fn personal_owner(
+        &self,
+        profile: &ServerProfileId,
+    ) -> Result<Option<(String, String)>, LibraryError> {
+        Ok(self.conn.query_row("SELECT server_id,principal FROM catalog_identity WHERE profile_id=?1 AND principal!='guest'",[&profile.0],|r|Ok((r.get(0)?,r.get(1)?))).optional()?)
+    }
+
+    pub fn preference(
+        &self,
+        profile: &ServerProfileId,
+        app: &str,
+    ) -> Result<(bool, bool), LibraryError> {
+        Ok(self.conn.query_row("SELECT favorite,hidden FROM personal_preferences JOIN catalog_identity USING(server_id,principal) WHERE profile_id=?1 AND app_id=?2",params![profile.0,app],|r|Ok((r.get(0)?,r.get(1)?))).optional()?.unwrap_or_default())
+    }
+
+    pub fn update_preference(
+        &mut self,
+        profile: &ServerProfileId,
+        client: &ApiClient,
+        owner: &str,
+        app: &str,
+        favorite: bool,
+        hidden: bool,
+    ) -> Result<(), LibraryError> {
+        let (server, user) = self
+            .personal_owner(profile)?
+            .ok_or_else(|| invalid("sign in before editing library preferences"))?;
+        if owner != user {
+            return Err(invalid("account changed"));
+        }
+        let parse =
+            |value: &str| Uuid::parse_str(value).map_err(|_| invalid("invalid library identity"));
+        client.set_library_preference(
+            parse(&server)?,
+            parse(&user)?,
+            parse(app)?,
+            favorite,
+            hidden,
+        )?;
+        self.conn.execute("INSERT INTO personal_preferences(server_id,principal,app_id,favorite,hidden) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(server_id,principal,app_id) DO UPDATE SET favorite=excluded.favorite,hidden=excluded.hidden",params![server,user,app,favorite,hidden])?;
         Ok(())
     }
 
@@ -697,6 +1038,9 @@ impl Library {
         id: &ServerProfileId,
         artifact_id: &str,
     ) -> Result<Option<Cached<Artifact>>, LibraryError> {
+        if let Some(rows) = self.scoped_cache(id, "artifacts", None, Some(artifact_id))? {
+            return Ok(rows.into_iter().next());
+        }
         let profile = self.profile(id)?;
         let raw: Option<(String, i64)> = self
             .conn
@@ -723,6 +1067,9 @@ impl Library {
         id: &ServerProfileId,
         release_id: &str,
     ) -> Result<Option<Cached<DeclarationSnapshot>>, LibraryError> {
+        if let Some(rows) = self.scoped_cache(id, "snapshots", None, Some(release_id))? {
+            return Ok(rows.into_iter().next());
+        }
         let profile = self.profile(id)?;
         let raw: Option<(String,i64)> = self.conn.query_row("SELECT snapshot_json,last_seen FROM snapshots WHERE profile_id=?1 AND release_id=?2", params![id.0,release_id], |row| Ok((row.get(0)?,row.get(1)?))).optional()?;
         raw.map(|(json, last_seen)| {
@@ -744,6 +1091,9 @@ impl Library {
         table: &str,
         parent: Option<&str>,
     ) -> Result<Vec<Cached<T>>, LibraryError> {
+        if let Some(rows) = self.scoped_cache(id, table, parent, None)? {
+            return Ok(rows);
+        }
         let profile = self.profile(id)?;
         let (sql, parent) = match (table, parent) {
             ("apps", _) => (
@@ -797,6 +1147,11 @@ impl Library {
         if profile.origin != client.origin() {
             return Err(invalid("client origin does not match profile"));
         }
+        if profile.auth_mode == "secure" && !client.has_bearer() {
+            return Err(crate::api::ApiError::Authentication(None).into());
+        }
+        self.check_client_epoch(id, client)?;
+        let epoch = self.catalog_epoch(id)?;
         let fetched = fetch_catalog(client);
         let fetched = match fetched {
             Ok(value) => value,
@@ -812,12 +1167,89 @@ impl Library {
                     | LibraryError::Invalid(_) => "protocol-error",
                     _ => "http-error",
                 };
+                if matches!(status, "authentication-required" | "forbidden") {
+                    self.lock_matching_account(id, epoch)?;
+                }
                 self.connection_result(id, None, status)?;
                 return Err(error);
             }
         };
+        if profile.account_id.is_some() && fetched.owner.1 != profile.account_id {
+            return Err(invalid(
+                "account differs from the connected profile; sign in explicitly to switch",
+            ));
+        }
         let time = now()?.max(profile.last_sync.unwrap_or(0).saturating_add(1));
         let tx = self.conn.transaction()?;
+        let current: Option<i64> = tx
+            .query_row(
+                "SELECT epoch FROM catalog_identity WHERE profile_id=?1",
+                [&id.0],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if current != epoch {
+            return Err(invalid("account changed during catalog synchronization"));
+        }
+        if let (Some(server), user) = &fetched.owner {
+            if user.is_some() {
+                tx.execute(
+                    "UPDATE profiles SET auth_mode='secure' WHERE id=?1",
+                    [&id.0],
+                )?;
+            }
+            let principal = user.as_deref().unwrap_or("guest");
+            tx.execute("INSERT INTO catalog_identity(profile_id,server_id,principal,epoch) VALUES(?1,?2,?3,1) ON CONFLICT(profile_id) DO UPDATE SET server_id=excluded.server_id,principal=excluded.principal,epoch=CASE WHEN catalog_identity.principal IS excluded.principal AND catalog_identity.server_id IS excluded.server_id THEN epoch ELSE epoch+1 END",params![id.0,server,principal])?;
+            tx.execute(
+                "DELETE FROM account_catalog WHERE profile_id=?1 AND server_id=?2 AND principal=?3",
+                params![id.0, server, principal],
+            )?;
+            if let Some(name) = &fetched.username {
+                tx.execute("INSERT INTO account_names(server_id,principal,name) VALUES(?1,?2,?3) ON CONFLICT(server_id,principal) DO UPDATE SET name=excluded.name",params![server,principal,name])?;
+            }
+            if user.is_some() {
+                tx.execute(
+                    "DELETE FROM personal_preferences WHERE server_id=?1 AND principal=?2",
+                    params![server, principal],
+                )?;
+                for pref in &fetched.preferences {
+                    tx.execute("INSERT INTO personal_preferences(server_id,principal,app_id,favorite,hidden) VALUES(?1,?2,?3,?4,?5)",params![server,principal,pref.app_id,pref.favorite,pref.hidden])?;
+                }
+            }
+            let mut insert=tx.prepare("INSERT INTO account_catalog(profile_id,server_id,principal,kind,id,parent,position,metadata_json,last_seen) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)")?;
+            let mut save = |kind: &str,
+                            key: &str,
+                            parent: &str,
+                            position: usize,
+                            json: String|
+             -> Result<(), LibraryError> {
+                insert.execute(params![
+                    id.0, server, principal, kind, key, parent, position, json, time
+                ])?;
+                Ok(())
+            };
+            for (pos, v) in fetched.apps.iter().enumerate() {
+                save("apps", &v.id, "", pos, serde_json::to_string(v)?)?;
+            }
+            for (pos, v) in fetched.releases.iter().enumerate() {
+                save("releases", &v.id, &v.app_id, pos, serde_json::to_string(v)?)?;
+            }
+            for (pos, v) in fetched.associations.iter().enumerate() {
+                save(
+                    "associations",
+                    &v.id,
+                    &v.release_id,
+                    pos,
+                    serde_json::to_string(v)?,
+                )?;
+            }
+            for v in &fetched.artifacts {
+                save("artifacts", &v.id, "", 0, serde_json::to_string(v)?)?;
+            }
+            for (v, _) in &fetched.snapshots {
+                save("snapshots", &v.release_id, "", 0, serde_json::to_string(v)?)?;
+            }
+        }
         for app in &fetched.apps {
             tx.execute("INSERT INTO apps(profile_id,id,metadata_json,last_seen) VALUES (?1,?2,?3,?4) ON CONFLICT(profile_id,id) DO UPDATE SET metadata_json=excluded.metadata_json,last_seen=excluded.last_seen", params![id.0,app.id,serde_json::to_string(app)?,time])?;
         }
@@ -865,6 +1297,9 @@ pub struct SyncSummary {
 }
 
 struct FetchedCatalog {
+    owner: (Option<String>, Option<String>),
+    preferences: Vec<crate::api::identity::Preference>,
+    username: Option<String>,
     capabilities: Capabilities,
     apps: Vec<App>,
     releases: Vec<Release>,
@@ -876,6 +1311,7 @@ struct FetchedCatalog {
 
 fn fetch_catalog(client: &ApiClient) -> Result<FetchedCatalog, LibraryError> {
     let capabilities = client.ensure_read_compatible()?;
+    let owner = Library::download_owner(client, &capabilities)?;
     let page_size = capabilities
         .page_size()
         .map_err(crate::api::ApiError::Incompatible)?;
@@ -926,7 +1362,34 @@ fn fetch_catalog(client: &ApiClient) -> Result<FetchedCatalog, LibraryError> {
             releases.push(release);
         }
     }
+    let preferences = match &owner {
+        (Some(server), Some(user)) => client.library_preferences(
+            server
+                .parse()
+                .map_err(|_| invalid("invalid Server identity"))?,
+            user.parse().map_err(|_| invalid("invalid user identity"))?,
+        )?,
+        _ => Vec::new(),
+    };
+    let username = if let (Some(server), Some(user)) = &owner {
+        Some(
+            client
+                .verify_owner(
+                    server
+                        .parse()
+                        .map_err(|_| invalid("invalid Server identity"))?,
+                    user.parse()
+                        .map_err(|_| invalid("invalid account identity"))?,
+                )?
+                .username,
+        )
+    } else {
+        None
+    };
     Ok(FetchedCatalog {
+        username,
+        preferences,
+        owner,
         capabilities,
         apps,
         releases,
@@ -1041,6 +1504,36 @@ CREATE TABLE installation_sources (
  PRIMARY KEY(generation_id,association_id,artifact_id)
 );
 PRAGMA user_version=7;
+COMMIT;
+"#;
+
+const MIGRATE_V9: &str = r#"
+BEGIN IMMEDIATE;
+CREATE TABLE IF NOT EXISTS catalog_identity(
+ profile_id TEXT PRIMARY KEY REFERENCES profiles(id), server_id TEXT, principal TEXT, epoch INTEGER NOT NULL DEFAULT 0
+);
+INSERT OR IGNORE INTO catalog_identity(profile_id) SELECT id FROM profiles;
+CREATE TABLE IF NOT EXISTS account_names(server_id TEXT NOT NULL,principal TEXT NOT NULL,name TEXT NOT NULL,PRIMARY KEY(server_id,principal));
+CREATE TABLE IF NOT EXISTS personal_preferences(
+ server_id TEXT NOT NULL, principal TEXT NOT NULL, app_id TEXT NOT NULL,
+ favorite INTEGER NOT NULL,hidden INTEGER NOT NULL,PRIMARY KEY(server_id,principal,app_id)
+);
+CREATE TABLE IF NOT EXISTS account_catalog(
+ profile_id TEXT NOT NULL REFERENCES profiles(id), server_id TEXT NOT NULL, principal TEXT NOT NULL,
+ kind TEXT NOT NULL, id TEXT NOT NULL, parent TEXT NOT NULL, position INTEGER NOT NULL,
+ metadata_json TEXT NOT NULL, last_seen INTEGER NOT NULL,
+ PRIMARY KEY(profile_id,server_id,principal,kind,id)
+);
+CREATE INDEX IF NOT EXISTS account_catalog_parent ON account_catalog(profile_id,server_id,principal,kind,parent,position);
+CREATE TABLE IF NOT EXISTS download_owners(
+ job_id TEXT PRIMARY KEY REFERENCES download_jobs(id) ON DELETE CASCADE,
+ server_id TEXT,
+ user_id TEXT,
+ CHECK(user_id IS NULL OR server_id IS NOT NULL)
+);
+UPDATE download_jobs SET state='Quarantined',auto_resume=0
+ WHERE state IN ('Queued','FetchingInventory','Downloading','Paused','Verifying','Failed') AND id NOT IN (SELECT job_id FROM download_owners);
+PRAGMA user_version=9;
 COMMIT;
 "#;
 
@@ -1173,6 +1666,20 @@ mod tests {
     }
 
     #[test]
+    fn device_id_survives_restart_and_is_independent_for_each_frontend() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::open(paths(&dir)).unwrap();
+        let desktop = library.device_id("desktop").unwrap();
+        let decky = library.device_id("decky").unwrap();
+        assert_ne!(desktop, decky);
+        drop(library);
+        let library = Library::open(paths(&dir)).unwrap();
+        assert_eq!(desktop, library.device_id("desktop").unwrap());
+        assert_eq!(decky, library.device_id("decky").unwrap());
+        assert_ne!(decky, library.device_id("cli").unwrap());
+    }
+
+    #[test]
     fn library_reopens_and_rejects_unknown_schema() {
         let dir = tempfile::tempdir().unwrap();
         let paths = paths(&dir);
@@ -1236,7 +1743,7 @@ mod tests {
             lib.conn
                 .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                 .unwrap(),
-            8
+            SCHEMA_VERSION
         );
     }
 
@@ -1302,7 +1809,7 @@ mod tests {
                         lib.conn
                             .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))
                             .unwrap(),
-                        8
+                        SCHEMA_VERSION
                     );
                 })
             })

@@ -540,6 +540,7 @@ impl Library {
         release: &str,
         request: &ResolveRequest,
     ) -> Result<SavedPlan, LibraryError> {
+        self.require_authenticated_owner(profile, client)?;
         if self.profile(profile)?.origin != client.origin() {
             return Err(invalid("profile origin mismatch"));
         }
@@ -801,6 +802,20 @@ impl Library {
         self.conn.execute("INSERT INTO installation_plans(id,profile_id,plan_json,fingerprint) VALUES (?1,?2,?3,?4)",rusqlite::params![saved.id,profile.0,json,saved.fingerprint])?;
         Ok(saved)
     }
+    pub fn visible_plans(&self, profile: &ServerProfileId) -> Result<Vec<SavedPlan>, LibraryError> {
+        let mut plans = Vec::new();
+        for plan in self.saved_plans(profile)? {
+            if self.catalog_allows(
+                profile,
+                "releases",
+                plan.plan["releaseId"].as_str().unwrap_or(""),
+            )? {
+                plans.push(plan);
+            }
+        }
+        Ok(plans)
+    }
+
     pub fn saved_plans(&self, profile: &ServerProfileId) -> Result<Vec<SavedPlan>, LibraryError> {
         let mut stmt=self.conn.prepare("SELECT id,plan_json,fingerprint FROM installation_plans WHERE profile_id=?1 ORDER BY id")?;
         let rows = stmt.query_map([&profile.0], |r| {

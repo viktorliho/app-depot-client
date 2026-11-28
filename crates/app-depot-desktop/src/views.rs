@@ -625,6 +625,9 @@ impl Desktop {
                 .active
                 .as_ref()
                 .is_some_and(|id| !self.sync_errors.contains_key(&id.0));
+        if self.snapshot.apps.iter().any(|app| app.preference.1) {
+            ui.checkbox(&mut self.show_hidden, "Show hidden applications");
+        }
         let query = self.search.to_lowercase();
         let mut apps: Vec<_> = self
             .snapshot
@@ -632,6 +635,7 @@ impl Desktop {
             .iter()
             .filter(|a| {
                 catalog_item_visible(a.stale, current_catalog)
+                    && (!a.preference.1 || self.show_hidden)
                     && (query.is_empty()
                         || a.app.name.to_lowercase().contains(&query)
                         || a.app.slug.to_lowercase().contains(&query))
@@ -642,6 +646,7 @@ impl Desktop {
         if self.sort_desc {
             apps.reverse();
         }
+        apps.sort_by_key(|app| !app.preference.0);
         if apps.is_empty() {
             if self.snapshot.apps.is_empty() {
                 self.empty_panel(
@@ -1172,6 +1177,14 @@ impl Desktop {
                         ui.set_max_width(if narrow {hero_width-44.0} else {(hero_width-44.0-art_width-12.0).max(220.0)});
                         ui.label(design::eyebrow("APPLICATION",palette));
                         ui.label(RichText::new(&view.app.name).size(if hero_width < 720.0 { 26.0 } else { 32.0 }).strong());
+                        if let (Some(user),Some(profile))=(&view.user,&self.active) {
+                            ui.horizontal(|ui|{
+                                for (label,favorite,hidden) in [(if view.preference.0{"Remove favorite"}else{"Favorite"},!view.preference.0,view.preference.1),(if view.preference.1{"Restore"}else{"Hide"},view.preference.0,!view.preference.1)]{
+                                    if ui.button(label).clicked(){self.send(Command::Preference{profile:profile.clone(),user:user.clone(),app:view.app.id.clone(),favorite,hidden});}
+                                }
+                            });
+                        }
+
                         if let Some(developer)=info.as_ref().and_then(|c|c.developer.as_deref()) {
                             ui.label(RichText::new(format!("By {developer}")).size(15.0).color(palette.muted));
                         }
@@ -2293,11 +2306,15 @@ impl Desktop {
                 }
                 if ui.button("+ Add Server").clicked() { self.begin_setup(); }
                 if let Some(p)=self.profile().cloned() {
-                    ui.add_space(10.0); ui.label(RichText::new(&p.name).size(17.0).strong()); ui.label(&p.origin);
+                    ui.add_space(10.0); ui.label(RichText::new(&p.name).size(17.0).strong()); ui.label(&p.origin); if let Some(name)=&p.account_name{ui.label(format!("Signed in as {name}"));}
                     status_line(ui,&p,self.syncing.contains(&p.id.0)); ui.label(RichText::new(format!("Last catalog refresh: {}",format_time(p.last_sync))).small().weak());
                     if p.origin.starts_with("http://") { ui.label(RichText::new("HTTP on the local network is unencrypted, including Bearer tokens.").color(Color32::from_rgb(205,145,65))); }
                     if !p.archived {
                         ui.horizontal_wrapped(|ui| {
+                            if ui.button("Sign in / switch account").clicked() {
+                                self.begin_setup();self.switch_profile=Some(p.id.clone());self.profile_name=p.name.clone();self.profile_url=p.origin.clone();self.login_method=LoginMethod::Password;
+                            }
+                            if (p.account_id.is_some() || p.auth_mode=="secure") && ui.button("Sign out").clicked(){self.confirmation=Some(Confirmation::RemoveToken);}
                             if ui.button("Refresh now").clicked() { self.send(Command::Sync(p.id.clone())); }
                             if ui.button("Open Server Account page").clicked() { open_account(ui.ctx(), &p.origin); }
                         });
@@ -2445,27 +2462,38 @@ impl Desktop {
             ui.label("Server URL"); ui.add_enabled(self.setup!=Setup::Checking,egui::TextEdit::singleline(&mut self.profile_url).hint_text("https://depot.example.org").desired_width(470.0));
             ui.label("Display name"); ui.add_enabled(self.setup!=Setup::Checking,egui::TextEdit::singleline(&mut self.profile_name).hint_text("My server").desired_width(470.0));
             ui.add_enabled(self.setup!=Setup::Checking,egui::Checkbox::new(&mut self.allow_http,"Allow unencrypted LAN HTTP"));
-            if self.allow_http {ui.label(RichText::new("HTTP exposes Bearer tokens to anyone able to observe this network.").small().color(Color32::from_rgb(205,145,65)));}
+            if self.allow_http {ui.label(RichText::new("HTTP exposes passwords, pairing codes and Bearer tokens to anyone able to observe this network.").small().color(Color32::from_rgb(205,145,65)));}
             if let Some(error)=&self.setup_error {ui.add_space(8.0);ui.colored_label(Color32::from_rgb(210,95,95),error);}
-            if self.setup==Setup::Token {
-                ui.add_space(8.0); ui.label("Sign in to the Server in your browser, open Account and create a personal API token. It is displayed once.");
-                if ui.button("Open Server Account page").clicked() && let Err(e)=open_account_checked(ctx,&self.profile_url,self.allow_http) {self.setup_error=Some(e);}
-                ui.horizontal(|ui| {ui.add(egui::TextEdit::singleline(&mut self.token).password(!self.token_visible).hint_text("Paste personal API token").desired_width(300.0));ui.checkbox(&mut self.token_visible,"Show");});
-                ui.checkbox(&mut self.token_persist,"Save securely on this device");
-                if !self.token_persist {ui.label(RichText::new("Session-only token is forgotten when App Depot closes.").small().weak());}
-            }
+            ui.add_enabled_ui(self.setup!=Setup::Checking,|ui|{
+                ui.horizontal_wrapped(|ui|{
+                    for (method,label) in [(LoginMethod::Guest,"Guest"),(LoginMethod::Password,"Password"),(LoginMethod::Pair,"Quick Connect"),(LoginMethod::Token,"Personal token")]{
+                        ui.selectable_value(&mut self.login_method,method,label);
+                    }
+                });
+                if self.login_method==LoginMethod::Password {
+                    ui.add(egui::TextEdit::singleline(&mut self.username).hint_text("Username"));
+                    ui.add(egui::TextEdit::singleline(&mut self.password).password(true).hint_text("Password"));
+                } else if self.login_method==LoginMethod::Token {
+                    ui.add(egui::TextEdit::singleline(&mut self.token).password(true).hint_text("Personal access token"));
+                }
+                if self.login_method!=LoginMethod::Guest {
+                    ui.checkbox(&mut self.token_persist,"Save session securely on this device");
+                }
+            });
+            if self.login_method!=LoginMethod::Guest && ui.button("Open Server Portal").clicked() && let Err(e)=open_account_checked(ctx,&self.profile_url,self.allow_http){self.setup_error=Some(e);}
             ui.add_space(14.0);
             ui.horizontal(|ui| {
-                if ui.button("Cancel").clicked() {self.send(Command::CancelConnect(self.connect_attempt));self.setup=Setup::Closed;self.token.clear();self.setup_error=None;}
-                let allowed=self.setup!=Setup::Checking && !self.profile_url.trim().is_empty() && (self.setup!=Setup::Token||!self.token.is_empty());
+                if ui.button("Cancel").clicked() {self.send(Command::CancelConnect(self.connect_attempt));self.setup=Setup::Closed;self.password.clear();self.token.clear();self.setup_error=None;}
+                let allowed=self.setup!=Setup::Checking && !self.profile_url.trim().is_empty() && match self.login_method {LoginMethod::Password=>!self.username.trim().is_empty()&&!self.password.is_empty(),LoginMethod::Token=>!self.token.is_empty(),_=>true};
                 if ui.add_enabled(allowed,design::primary(if self.setup==Setup::Token{"Verify & connect"}else if self.setup==Setup::Checking{"Checking…"}else{"Connect"},design::palette(ui))).clicked() {
                     let url=self.profile_url.trim().to_owned();
                     match ApiClient::new(&url,None,self.allow_http) {
                         Err(e)=>self.setup_error=Some(e.to_string()),
                         Ok(api)=>{ self.setup_error=None; let name=if self.profile_name.trim().is_empty(){api.origin().trim_end_matches('/').split('/').next_back().unwrap_or("Server").to_owned()}else{self.profile_name.trim().to_owned()};
-                            let token=if self.token.is_empty(){None}else{Some(self.token.clone())};
+                            let token=(self.login_method==LoginMethod::Token).then(||std::mem::take(&mut self.token));
+                            let password=(self.login_method==LoginMethod::Password).then(||(self.username.clone(),std::mem::take(&mut self.password)));
                             self.connect_attempt=self.connect_attempt.wrapping_add(1);
-                            self.send(Command::Connect{name,url,allow_http:self.allow_http,token,persist:self.token_persist,attempt:self.connect_attempt});self.setup=Setup::Checking; }
+                            self.send(Command::Connect{existing:self.switch_profile.clone(),name,url,password,pair:self.login_method==LoginMethod::Pair,allow_http:self.allow_http,token,persist:self.token_persist,attempt:self.connect_attempt});self.setup=Setup::Checking; }
                     }
                 }
             });
@@ -2486,7 +2514,9 @@ impl Desktop {
             Confirmation::Move => {
                 "Changing the origin creates a separate profile. Existing cache and downloads remain with the archived origin."
             }
-            Confirmation::RemoveToken => "Remove this server's saved or session token?",
+            Confirmation::RemoveToken => {
+                "Sign out on this device? Installed applications and local files are retained."
+            }
             Confirmation::RemoveInstallation => {
                 if cfg!(windows) {
                     "Uninstall this working copy? Verified downloads and managed saves are kept. Running, modified or unverified installations are refused."

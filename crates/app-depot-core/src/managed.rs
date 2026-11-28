@@ -625,6 +625,7 @@ impl Library {
         profile: &ServerProfileId,
         app: &str,
     ) -> Result<Option<LocalUninstall>, LibraryError> {
+        self.require_catalog_entry(profile, "apps", app)?;
         let mut preview =
             self.inspect_uninstall(profile, app, &self.uninstall_targets(profile, app)?)?;
         if let Some(preview) = &mut preview {
@@ -652,6 +653,7 @@ impl Library {
         app: &str,
         revision: &str,
     ) -> Result<bool, LibraryError> {
+        self.require_catalog_entry(profile, "apps", app)?;
         let _lifecycle = self.lifecycle_lock()?;
         let _download = self.lock_download_slot()?;
         let ids = self.journal_uninstall(profile, app, revision)?;
@@ -1282,7 +1284,17 @@ impl Library {
                 row.get::<_, String>(0)
             })?
             .collect::<Result<Vec<_>, _>>()?;
-        ids.iter().map(|id| self.installation(id)).collect()
+        let mut entries = Vec::new();
+        for id in ids {
+            let item = self.installation(&id)?;
+            if let Some(profile) = profile
+                && !self.catalog_allows(profile, "apps", &item.app_id)?
+            {
+                continue;
+            }
+            entries.push(item);
+        }
+        Ok(entries)
     }
 
     pub fn installation(&self, id: &str) -> Result<Installation, LibraryError> {

@@ -47,6 +47,13 @@ enum Confirmation {
     Exit,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum LoginMethod {
+    Guest,
+    Password,
+    Pair,
+    Token,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Setup {
     Closed,
     Url,
@@ -114,6 +121,11 @@ struct Desktop {
     edit_allow_http: bool,
     allow_http: bool,
     token: String,
+    switch_profile: Option<ServerProfileId>,
+    login_method: LoginMethod,
+    username: String,
+    password: String,
+    show_hidden: bool,
     token_persist: bool,
     token_visible: bool,
     confirmation: Option<Confirmation>,
@@ -190,6 +202,11 @@ impl Desktop {
             edit_allow_http: false,
             allow_http: false,
             token: String::new(),
+            switch_profile: None,
+            login_method: LoginMethod::Guest,
+            username: String::new(),
+            password: String::new(),
+            show_hidden: false,
             token_persist: true,
             token_visible: false,
             confirmation: None,
@@ -236,6 +253,9 @@ impl Desktop {
     }
     fn begin_setup(&mut self) {
         self.profile_name.clear();
+        self.password.clear();
+        self.login_method = LoginMethod::Guest;
+        self.switch_profile = None;
         self.profile_url.clear();
         self.token.clear();
         self.token_visible = false;
@@ -280,6 +300,27 @@ impl Desktop {
                     #[cfg(windows)]
                     {
                         self.snapshot.update_occupancy_clear = s.update_occupancy_clear;
+                    }
+                    if let Some(id) = &self.active {
+                        let previous = self
+                            .snapshot
+                            .profiles
+                            .iter()
+                            .find(|p| &p.id == id)
+                            .and_then(|p| p.account_id.as_ref());
+                        let current = s
+                            .profiles
+                            .iter()
+                            .find(|p| &p.id == id)
+                            .and_then(|p| p.account_id.as_ref());
+                        if previous != current {
+                            self.textures.clear();
+                            self.art_requested.clear();
+                            self.selected_app = None;
+                            self.selected_job = None;
+                            self.install_dialog = None;
+                            self.standard_remove = None;
+                        }
                     }
                     self.snapshot.profiles = s.profiles;
                     self.snapshot.library_data = s.library_data;
@@ -386,7 +427,9 @@ impl Desktop {
                     binding,
                     image,
                 } => {
-                    if self.active.as_ref() == Some(&profile) {
+                    if self.active.as_ref() == Some(&profile)
+                        && self.snapshot.apps.iter().any(|row| row.app.id == app)
+                    {
                         let key = ArtKey {
                             profile: profile.0,
                             app,
@@ -430,6 +473,7 @@ impl Desktop {
                     self.setup = Setup::Closed;
                     self.setup_error = None;
                     self.profile_name.clear();
+                    self.switch_profile = None;
                     self.profile_url.clear();
                     self.token.clear();
                     self.screen = Screen::Catalog;
@@ -445,6 +489,11 @@ impl Desktop {
                 Event::RefreshError { profile, message } => {
                     self.sync_errors.insert(profile.0, message);
                 }
+                Event::Pairing { attempt, message } => {
+                    if attempt == self.connect_attempt && self.setup == Setup::Checking {
+                        self.setup_error = Some(message);
+                    }
+                }
                 Event::ConnectionResult {
                     connected,
                     needs_token,
@@ -455,6 +504,9 @@ impl Desktop {
                         self.setup_error = None;
                     } else {
                         self.setup = if needs_token {
+                            if self.login_method == LoginMethod::Guest {
+                                self.login_method = LoginMethod::Password;
+                            }
                             Setup::Token
                         } else {
                             Setup::Url

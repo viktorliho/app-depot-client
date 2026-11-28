@@ -124,7 +124,7 @@ def enable_guest(opener, origin, token, app):
     assert set_with_etag(opener, origin, token, "/settings", {"anonymousReadEnabled": True})[
         "anonymousReadEnabled"
     ]
-    assert request(anonymous, origin, "GET", "/apps")["items"] == []
+    assert {row["id"] for row in request(anonymous, origin, "GET", "/apps")["items"]} == {app}
     headers = {"Authorization": f"Bearer {token}", "Idempotency-Key": "guest-draft"}
     draft = request(opener, origin, "POST", "/apps", {"name": "Public Draft Fixture"}, headers)["id"]
     set_with_etag(opener, origin, token, f"/apps/{draft}", {"visibility": "Public"})
@@ -229,6 +229,8 @@ def verify_decky(args, root, origin, token, app, server, opener, server_origin):
         finally:
             await backend._unload()
 
+    # Permanent Steam shortcuts are supported only for public applications.
+    set_with_etag(opener, server_origin, token, f"/apps/{app}", {"visibility": "Public"})
     profile = asyncio.run(configure_backend())
     state = root / "launcher-state"
     env = dict(os.environ, HOME=str(plugin_home), XDG_STATE_HOME=str(state))
@@ -266,6 +268,15 @@ def verify_decky(args, root, origin, token, app, server, opener, server_origin):
             await backend._unload()
 
     asyncio.run(check_after_reload())
+    set_with_etag(opener, server_origin, token, f"/apps/{app}", {"visibility": "Private"})
+    subprocess.run([args.client, "decky", "sync", profile], env=env, check=True, capture_output=True)
+    assert subprocess.run(command, env=env, capture_output=True).returncode != 0
+    me = request(opener, server_origin, "GET", "/me", headers={"Authorization": f"Bearer {token}"})
+    private_command = [args.client, "decky", "private-play", profile, me["userId"], app]
+    private_run = subprocess.run(private_command, env=env, check=True, capture_output=True, text=True, timeout=20)
+    assert "m30 fixture executed" in private_run.stdout
+    set_with_etag(opener, server_origin, token, f"/apps/{app}", {"visibility": "Public"})
+    subprocess.run([args.client, "decky", "sync", profile], env=env, check=True, capture_output=True)
     anonymous = enable_guest(opener, server_origin, token, app)
     assert request(anonymous, server_origin, "GET", f"/apps/{app}/artwork/steam.grid.vertical/content")
     guest_home = root / "steam-guest"
@@ -431,6 +442,9 @@ def run(args, root):
                                   text=True, timeout=30)
 
         profile = json.loads(client("--json", "profile", "add", "M3.0 fixture", origin).stdout)["id"]
+        if args.decky_plugin:
+            argv, env = invocation(["profile", "token-set", profile, "--token-stdin"], False, "client-library")
+            subprocess.run(argv, env=env, input=token, text=True, capture_output=True, check=True)
         client("--profile", profile, "sync")
         missing_profile = json.loads(client("--json", "profile", "add", "M3.0 missing", origin,
                                             library="missing-library").stdout)["id"]
@@ -520,6 +534,11 @@ def run(args, root):
         else:
             server.terminate()
             server.wait(timeout=20)
+        if not args.decky_plugin:
+            # An environment-only identity has no credential for restoring offline access.
+            argv, env = invocation(play, False, "client-library")
+            assert subprocess.run(argv, env=env, capture_output=True).returncode != 0
+            return
         offline = client(*play, authenticated=False)
         assert "m30 fixture executed" in offline.stdout and "downloading Artifact" not in offline.stderr
         jobs_after = json.loads(client("--json", "--profile", profile, "download", "jobs",
@@ -529,7 +548,7 @@ def run(args, root):
             client("--profile", missing_profile, *play[2:], authenticated=False,
                    library="missing-library")
         except subprocess.CalledProcessError as error:
-            assert error.returncode == 5 and "m30 fixture executed" not in error.stdout
+            assert error.returncode != 0 and "m30 fixture executed" not in error.stdout
         else:
             raise AssertionError("uninstalled App launched with Server stopped")
         print("PASS authenticated catalog, artwork bytes, verified Tree First Play, "

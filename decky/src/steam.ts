@@ -2,6 +2,8 @@ export type CatalogApp = {
   id: string;
   name: string;
   stale: boolean;
+  publicShortcut: boolean;
+  hidden?:boolean;
   downloaded: boolean;
   installations: { id: string; state: string }[];
 };
@@ -47,7 +49,7 @@ export function steamId(raw: string): string {
 
 const types = { 'steam.grid.vertical': 0, 'steam.hero': 1, logo: 2, 'steam.grid.horizontal': 3 } as const;
 
-function details(steam: SteamMethods, appid: number): Promise<Observation> {
+export function details(steam: SteamMethods, appid: number): Promise<Observation> {
   if (!steam.RegisterForAppDetails) return Promise.reject(new Error('Steam shortcut readback is unavailable'));
   return new Promise((resolve, reject) => {
     let request: { unregister(): void } | undefined;
@@ -82,7 +84,7 @@ export async function reconcile(
   };
   const issues: string[] = [];
   for (const row of rows) {
-    if (row.stale) continue;
+    if (row.stale || row.hidden || row.publicShortcut !== true) continue;
     try {
       guard();
       if (!steam.AddShortcut || !steam.RegisterForAppDetails) throw new Error('Steam shortcut API or readback is unavailable');
