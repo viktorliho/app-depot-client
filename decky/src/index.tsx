@@ -3,6 +3,7 @@ import { callable, definePlugin, toaster } from '@decky/api';
 import { ButtonItem, ConfirmModal, PanelSection, PanelSectionRow, showModal, Spinner, TextField, ToggleField } from '@decky/ui';
 import { artwork, details, reconcile, steamId } from './steam.ts';
 import type { Bridge, CatalogApp, Observation } from './steam.ts';
+import { accountTarget } from './account.ts';
 import { describeInstalled, removalPrompt } from './installed.ts';
 
 type Profile = { username?: string; userId?:string; id: string; origin: string; name: string; authenticated: boolean; status: string; lastSync: number | null };
@@ -209,7 +210,7 @@ function AppDepot() {
   const [diagnostics, setDiagnostics] = useState({ ...background });
   const [inventoryIssue, setInventoryIssue] = useState('');
   const [showDiagnostics, setShowDiagnostics] = useState(false);
-  const [origin, setOrigin] = useState('');
+  const [manualOrigin, setOrigin] = useState('');
   const [token, setToken] = useState('');
   const [useToken, setUseToken] = useState(false);
   const [manual, setManual] = useState(false);
@@ -225,6 +226,9 @@ function AppDepot() {
   const [searched, setSearched] = useState(false);
   const [discoveryError, setDiscoveryError] = useState('');
   const [allowHttp, setAllowHttp] = useState(false);
+  const target = accountTarget(status?.profiles ?? [], selected, manual);
+  const origin = manual ? manualOrigin : target?.origin ?? '';
+  const currentProfile = status?.profiles.find(p => p.origin === origin);
   const isHttp = /^http:\/\//i.test(origin.trim());
   const [message, setMessage] = useState('');
   const [busy, setBusy] = useState(false);
@@ -320,6 +324,8 @@ function AppDepot() {
     setOrigin(candidate?.origin ?? '');
     setUseToken(false);
     setToken('');
+    setPassword('');
+    setUsePassword(false);
     setAllowHttp(false);
     setMessage('');
   }
@@ -339,26 +345,20 @@ function AppDepot() {
   }
 
   return <>
-    <PanelSection title="Server">
-      {searching && <PanelSectionRow><div role="status">Searching for App Depot Servers…</div></PanelSectionRow>}
-      {discoveryError && <PanelSectionRow>{discoveryError}</PanelSectionRow>}
-      {searched && !searching && !discoveryError && !candidates.length && <PanelSectionRow>No Servers discovered</PanelSectionRow>}
-      {candidates.map(candidate => <PanelSectionRow key={candidate.origin}>
-        <ButtonItem layout="below" disabled={busy} description={`${candidate.origin} · ${verified[candidate.origin] ?? 'Unverified'}`}
-          onClick={() => choose(candidate)}>{candidate.name}</ButtonItem>
-      </PanelSectionRow>)}
-      <PanelSectionRow><ButtonItem layout="below" disabled={searching || busy} onClick={search}>Discover Servers</ButtonItem></PanelSectionRow>
-      <PanelSectionRow><ButtonItem layout="below" disabled={busy} onClick={() => choose()}>Enter address manually</ButtonItem></PanelSectionRow>
-      {(selected || manual) && <>
+    <PanelSection title="Account">
+      {!target && !manual && <PanelSectionRow><ButtonItem onClick={() => choose()}>Sign in to a server</ButtonItem></PanelSectionRow>}
+      {(target || manual) && <>
         {manual ? <PanelSectionRow><TextField label="Server URL" value={origin}
           onChange={event => { setOrigin(event.target.value); setAllowHttp(false); setToken(''); setMessage(''); }} /></PanelSectionRow>
-          : <PanelSectionRow>{selected?.origin}</PanelSectionRow>}
+          : <PanelSectionRow><div>{origin}</div><div>{currentProfile
+              ? `${currentProfile.username ?? (currentProfile.authenticated ? 'Sign-in required' : 'Guest')} · ${currentProfile.status}`
+              : 'New connection'}</div></PanelSectionRow>}
         {isHttp && <PanelSectionRow><ToggleField label="Allow unencrypted HTTP"
           description="HTTP sends passwords, pairing codes and access tokens without transport encryption. Only enable this if you accept that someone on the network could read the token."
           checked={allowHttp} onChange={setAllowHttp} disabled={busy} /></PanelSectionRow>}
         <PanelSectionRow><ButtonItem disabled={busy||!origin||(isHttp&&!allowHttp)||["starting","pending"].includes(pair.state)}
           description="Device sessions use Secret Service, or a private owner-only credential file if unavailable."
-          onClick={()=>operation(async()=>setPair(await pairStart(origin.trim(),isHttp&&allowHttp)))}>Quick Connect</ButtonItem></PanelSectionRow>
+          onClick={()=>operation(async()=>setPair(await pairStart(origin.trim(),isHttp&&allowHttp)))}>{currentProfile?.authenticated ? 'Switch account with Quick Connect' : 'Sign in with Quick Connect'}</ButtonItem></PanelSectionRow>
         {pair.state!=="idle" && <PanelSectionRow><div role="status">{pair.state==="pending"
           ? `Open ${pair.verification} and approve code ${pair.code}` : pair.state.replaceAll("_"," ")}</div></PanelSectionRow>}
         {["starting","pending"].includes(pair.state)&&<PanelSectionRow><ButtonItem onClick={()=>operation(async()=>setPair(await pairCancel()))}>Cancel pairing</ButtonItem></PanelSectionRow>}
@@ -391,7 +391,7 @@ function AppDepot() {
             setVerified(previous => ({ ...previous, [origin.trim()]: useToken ? 'Token verified' : 'Guest verified' }));
             await refresh(profile);
             setMessage(useToken ? lastOperations : `Guest · ${lastOperations}. Guest access includes only Public Published items.`);
-          })}>Save and synchronize</ButtonItem></PanelSectionRow>
+          })}>{useToken ? 'Sign in with access token' : 'Continue as Guest'}</ButtonItem></PanelSectionRow>
       </>}
       {status?.profiles.map(profile => <PanelSectionRow key={profile.id}>
         <ButtonItem layout="below" disabled={busy} description={`${profile.origin.startsWith("http://") ? "HTTP · unencrypted · " : ""}${profile.username ?? (profile.authenticated ? "Sign-in required" : "Guest")} · ${profile.status} · ${profile.lastSync ? new Date(profile.lastSync).toLocaleString() : 'Never synchronized'}`}
@@ -422,6 +422,21 @@ function AppDepot() {
             setPrivateRows(rows=>rows.map(v=>v.id===app.id?{...v,favorite,hidden}:v));
           })}>{label}</ButtonItem></PanelSectionRow>)}
       </React.Fragment>)}
+    </PanelSection>
+    <PanelSection title="Server connections">
+      {status?.profiles.filter(p => p.origin !== origin).map(p =>
+        <PanelSectionRow key={p.id}><ButtonItem disabled={busy} onClick={() => choose(p)}>
+          Manage {p.origin}
+        </ButtonItem></PanelSectionRow>)}
+      {searching && <PanelSectionRow><div role="status">Searching for App Depot Servers…</div></PanelSectionRow>}
+      {discoveryError && <PanelSectionRow>{discoveryError}</PanelSectionRow>}
+      {searched && !searching && !discoveryError && !candidates.length && <PanelSectionRow>No Servers discovered</PanelSectionRow>}
+      {candidates.map(candidate => <PanelSectionRow key={candidate.origin}>
+        <ButtonItem layout="below" disabled={busy} description={`${candidate.origin} · ${verified[candidate.origin] ?? 'Unverified'}`}
+          onClick={() => choose(candidate)}>{candidate.name}</ButtonItem>
+      </PanelSectionRow>)}
+      <PanelSectionRow><ButtonItem layout="below" disabled={searching || busy} onClick={search}>Discover Servers</ButtonItem></PanelSectionRow>
+      <PanelSectionRow><ButtonItem layout="below" disabled={busy} onClick={() => choose()}>Enter address manually</ButtonItem></PanelSectionRow>
     </PanelSection>
     <PanelSection title="Installed">
       {removal && <PanelSectionRow><div role="status" style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
