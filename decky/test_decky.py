@@ -31,6 +31,34 @@ ACCOUNT = "111"
 ID = 0x80000004
 
 
+class ReleaseDiscoveryTests(unittest.TestCase):
+    @staticmethod
+    def entry(version, **fields):
+        tag = f"decky-v{version}"
+        assets = [
+            {"name": name, "state": "uploaded", "size": 10,
+             "browser_download_url": f"https://github.com/{main.RELEASE_REPOSITORY}/releases/download/{tag}/{name}"}
+            for name in (f"AppDepot-Decky-v{version}-x86_64.zip", "SHA256SUMS",
+                         f"AppDepot-Decky-Installer-v{version}.py", "AppDepot-Decky-Installer.desktop")
+        ]
+        return {"tag_name": tag, "draft": False, "assets": assets, "body": "Notes", **fields}
+
+    def test_official_complete_beta_releases_only(self):
+        wrong_url = self.entry("1.0.0-beta.1")
+        wrong_url["assets"][0]["browser_download_url"] = "https://example.org/replacement"
+        incomplete = self.entry("1.0.0-beta.2")
+        incomplete["assets"].pop()
+        rows = [self.entry("0.4.0-beta.2"), self.entry("0.4.0-beta.11"),
+                self.entry("2.0.0-beta.1", draft=True), self.entry("0.4.0-beta.012"),
+                self.entry("9.0.0-beta.1", tag_name="v9.0.0"), incomplete, wrong_url]
+        self.assertEqual(main.newest_release(rows), {"version": "0.4.0-beta.11", "notes": "Notes"})
+
+    def test_walks_past_desktop_releases(self):
+        pages = [[{"tag_name": "v1"}] * 50, [self.entry("0.5.0-beta.1")]]
+        with patch.object(main, "urlopen", side_effect=[io.BytesIO(json.dumps(p).encode()) for p in pages]):
+            self.assertTrue(main.check_releases("0.4.0-beta.11")["newer"])
+
+
 class ConnectionTests(unittest.IsolatedAsyncioTestCase):
     async def test_only_recent_missing_game_display_is_reported(self):
         plugin = main.Plugin()

@@ -12,6 +12,7 @@ import stat
 import struct
 import tempfile
 import time
+from urllib.request import Request, urlopen
 from uuid import UUID
 
 
@@ -19,6 +20,55 @@ ROLES = {
     "steam.grid.vertical": "p", "steam.grid.horizontal": "",
     "steam.hero": "_hero", "logo": "_logo", "icon": "_appdepot_icon",
 }
+
+
+RELEASE_REPOSITORY = "viktorliho/app-depot-client"
+VERSION_NUMBER = r"(?:0|[1-9][0-9]{0,8})"
+BETA_VERSION = rf"{VERSION_NUMBER}\.{VERSION_NUMBER}\.{VERSION_NUMBER}-beta\.{VERSION_NUMBER}"
+
+
+def version_key(version):
+    return tuple(map(int, re.findall(r"[0-9]+", version)))
+
+
+def newest_release(entries):
+    candidates = []
+    for entry in entries:
+        tag = entry.get("tag_name", "")
+        if entry.get("draft") or not re.fullmatch("decky-v" + BETA_VERSION, tag):
+            continue
+        version = tag.removeprefix("decky-v")
+        package = f"AppDepot-Decky-v{version}-x86_64.zip"
+        names = {package, "SHA256SUMS", f"AppDepot-Decky-Installer-v{version}.py",
+                 "AppDepot-Decky-Installer.desktop"}
+        base = f"https://github.com/{RELEASE_REPOSITORY}/releases/download/{tag}/"
+        published = {asset["name"] for asset in entry.get("assets", [])
+                     if asset.get("state") == "uploaded" and asset.get("size", 0) > 0
+                     and asset.get("browser_download_url") == base + asset["name"]}
+        if names <= published:
+            candidates.append((version_key(version),
+                               {"version": version, "notes": entry.get("body") or ""}))
+    return max(candidates, key=lambda item: item[0])[1] if candidates else None
+
+
+def check_releases(installed):
+    entries = []
+    for page in range(1, 51):
+        url = f"https://api.github.com/repos/{RELEASE_REPOSITORY}/releases?per_page=50&page={page}"
+        with urlopen(Request(url, headers={"Accept": "application/vnd.github+json"}), timeout=15) as response:
+            payload = response.read(4 * 1024 * 1024 + 1)
+        if len(payload) > 4 * 1024 * 1024:
+            raise ValueError("Release metadata exceeds size limit")
+        batch = json.loads(payload)
+        if not isinstance(batch, list):
+            raise ValueError("Invalid release metadata")
+        entries.extend(batch)
+        if len(batch) < 50:
+            release = newest_release(entries)
+            if release:
+                release["newer"] = version_key(release["version"]) > version_key(installed)
+            return release
+    raise ValueError("Incomplete release listing")
 
 
 def identity(value):
@@ -267,7 +317,7 @@ class Plugin:
 
     async def request(self, method, *args):
         operations = {
-            "set_runtime": self.set_runtime, "status": self.status, "discover": self.discover, "test": self.test,
+            "check_updates": self.check_updates, "set_runtime": self.set_runtime, "status": self.status, "discover": self.discover, "test": self.test,
             "pair_start": self.pair_start, "pair_status": self.pair_status, "pair_cancel": self.pair_cancel,
             "password_login": self.password_login, "logout": self.logout,
             "cloud_panel": self.cloud_panel, "preference": self.preference, "private_library": self.private_library, "private_play": self.private_play,
@@ -298,11 +348,17 @@ class Plugin:
         package = json.loads((self.plugin / "package.json").read_text())
         version = package.get("version")
         if package.get("name") != "app-depot-decky" or not isinstance(version, str) or not re.fullmatch(
-            r"(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})-beta\.(?:0|[1-9][0-9]{0,8})",
+            BETA_VERSION,
             version,
         ):
             raise RpcFailure("package_metadata_invalid")
         return version
+
+    async def check_updates(self):
+        try:
+            return await asyncio.to_thread(check_releases, self.package_version())
+        except (OSError, ValueError) as error:
+            raise RpcFailure("release_unavailable") from error
 
     async def set_runtime(self, runtime):
         return await self._rust("decky", "set-runtime", runtime)

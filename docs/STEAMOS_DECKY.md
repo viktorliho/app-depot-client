@@ -135,7 +135,7 @@ The connection and TLS setup timeout is 20 seconds, and socket reads allow 30 se
 2. In SteamOS Desktop Mode, permit execution and launch the installer. It verifies the versioned installer script and ZIP, then replaces the App Depot plugin and restarts Decky.
 3. Return to Gaming Mode and open **Decky → App Depot → Settings & About** to confirm the installed Decky version. The panel links to the release page. Diagnostic details list the Rust core version separately.
 
-Manual Desktop Mode installation is the supported update policy. Gaming Mode offers the installed version, release link and diagnostics. App Depot does not check for new plugin versions, stage update packages or activate new versions in Gaming Mode.
+The Decky backend can check published releases on demand. It pages through the official repository's release list, compares supported x86-64 Decky beta versions numerically and requires the versioned ZIP, installer script, desktop entry and checksum list at their official release URLs. Discovery returns the published notes and whether the version is newer. A successful metadata check does not authorize installation. The Desktop Mode installer remains the supported installation and recovery mechanism.
 
 ## SteamOS MVP status
 
