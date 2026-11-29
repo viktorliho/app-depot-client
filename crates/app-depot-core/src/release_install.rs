@@ -313,6 +313,7 @@ mod coordinator {
             tx.execute("INSERT OR IGNORE INTO release_installations(id,profile_id,app_id,release_id) VALUES (?1,?2,?3,?4)",params![install_id,profile.0,plan.app_id,plan.release_id])?;
             if pending.is_none() {
                 tx.execute("INSERT INTO installation_generations(id,installation_id,plan_id,state) VALUES (?1,?2,?3,'Preparing')",params![id,install_id,plan_id])?;
+                tx.execute("INSERT INTO cloud_fresh_generations SELECT ?,profile_id,server_id,principal FROM catalog_identity WHERE profile_id=? AND server_id IS NOT NULL AND principal IS NOT NULL AND principal!='guest'",params![id,profile.0])?;
             }
             tx.execute("UPDATE installation_generations SET last_error=NULL WHERE id=?1 AND state='Preparing'", [&id])?;
             for (association, artifact) in &retained {
@@ -1451,35 +1452,97 @@ mod tests {
         let installation = lib.install_saved_plan(&profile, &plan_id, None).unwrap();
         let generation = installation.active_generation.unwrap();
         let payload = &installation.generations[0].path;
-        fs::write(payload.join("Save/Save.tmp"), b"excluded scratch file").unwrap();
+        let defaults = api
+            .user_data(server.parse().unwrap(), user.parse().unwrap())
+            .unwrap()
+            .policy_v1;
         let report = lib
             .cloud_panel(&profile, &api, &user, &app, CloudAction::Inspect)
             .unwrap();
-        let group = report["groups"][0]["groupId"].as_str().unwrap().to_owned();
-        let scope = report["groups"][0]["scopeDigest"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        lib.cloud_panel(
-            &profile,
-            &api,
-            &user,
-            &app,
-            CloudAction::Enable {
-                group: group.clone(),
-                scope: scope.clone(),
-            },
-        )
-        .unwrap();
-        lib.cloud_panel(
-            &profile,
-            &api,
-            &user,
-            &app,
-            CloudAction::Import { group, scope },
-        )
-        .unwrap();
+        if defaults {
+            assert_eq!(report["groups"][0]["policyState"], "enabledByDefault");
+            assert_eq!(
+                lib.conn
+                    .query_row("SELECT count(*) FROM cloud_bindings", [], |r| r
+                        .get::<_, i32>(0))
+                    .unwrap(),
+                0
+            );
+            let disabled = lib
+                .cloud_panel(
+                    &profile,
+                    &api,
+                    &user,
+                    &app,
+                    CloudAction::AppPolicy { enabled: false },
+                )
+                .unwrap();
+            assert_eq!(disabled["personalAppEnabled"], false);
+            // Restore the personal switch out of process, as the Portal would.
+            api.user_data(server.parse().unwrap(), user.parse().unwrap())
+                .unwrap()
+                .app_policy(&app, true)
+                .unwrap();
+            // An unowned historical slot or an overlapping foreign claim blocks
+            // implicit adoption even in an otherwise new installation.
+            let historical = payload.join("Save/Save8.usa");
+            fs::write(&historical, b"historical").unwrap();
+            assert!(lib.cloud_before_play(&profile, &release).unwrap().is_none());
+            fs::remove_file(historical).unwrap();
+            let foreign = uuid::Uuid::new_v4().to_string();
+            lib.conn
+                .execute(
+                    "INSERT INTO cloud_local_owners VALUES(?,?,?,?)",
+                    params![
+                        payload.join("Save").to_string_lossy().to_ascii_lowercase(),
+                        profile.0,
+                        server,
+                        foreign
+                    ],
+                )
+                .unwrap();
+            assert!(lib.cloud_before_play(&profile, &release).unwrap().is_none());
+            lib.conn
+                .execute("DELETE FROM cloud_local_owners WHERE user=?", [foreign])
+                .unwrap();
+            if !send {
+                lib.sync(&profile, &api).unwrap();
+                assert_eq!(
+                    lib.conn
+                        .query_row("SELECT count(*) FROM cloud_bindings", [], |row| row
+                            .get::<_, usize>(0))
+                        .unwrap(),
+                    1
+                );
+            }
+        } else {
+            let group = report["groups"][0]["groupId"].as_str().unwrap().to_owned();
+            let scope = report["groups"][0]["scopeDigest"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            lib.cloud_panel(
+                &profile,
+                &api,
+                &user,
+                &app,
+                CloudAction::Enable {
+                    group: group.clone(),
+                    scope: scope.clone(),
+                },
+            )
+            .unwrap();
+            lib.cloud_panel(
+                &profile,
+                &api,
+                &user,
+                &app,
+                CloudAction::Import { group, scope },
+            )
+            .unwrap();
+        }
         let play = lib.cloud_before_play(&profile, &release).unwrap().unwrap();
+        fs::write(payload.join("Save/Save.tmp"), b"excluded scratch file").unwrap();
         assert_eq!(payload.join("Save/Save5.usa").exists(), !send);
         let mut child = lib
             .play_declared(

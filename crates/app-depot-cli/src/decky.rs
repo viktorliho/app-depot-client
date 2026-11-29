@@ -510,10 +510,9 @@ pub(super) fn run_decky(options: &Options) -> Result<(), CliError> {
         }
         [_, cmd, id, user, app] if cmd == "cloud-panel" => {
             let profile = ServerProfileId(id.clone());
-            let api = profile_client(&library, &profile)?;
             let action = serde_json::from_reader(std::io::stdin().take(16385))
                 .map_err(|_| CliError::Decky("invalid_cloud_action"))?;
-            print_json(&library.cloud_panel(&profile, &api, user, app, action)?)?;
+            print_json(&library.device_cloud_panel(&profile, None, user, app, action)?)?;
         }
         [_, action, id] if action == "private-library" => {
             let profile = library.profile(&ServerProfileId(id.clone()))?;

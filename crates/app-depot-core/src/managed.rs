@@ -882,6 +882,7 @@ impl Library {
     ) -> Result<std::process::Child, LibraryError> {
         let _lock = self.lifecycle_lock()?;
         self.reject_incomplete_cloud_apply(profile, release)?;
+        self.conn.execute("DELETE FROM cloud_fresh_generations WHERE generation=(SELECT active_generation FROM release_installations WHERE profile_id=? AND release_id=?)",rusqlite::params![profile.0,release])?;
         if self.release_installation(profile, release)?.is_some() {
             return self.play_manifest(profile, release, association, entry, revision);
         }

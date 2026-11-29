@@ -32,6 +32,12 @@ struct Binding {
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Group {
+    #[serde(default)]
+    app_revision: String,
+    #[serde(default)]
+    release_revision: String,
+    #[serde(default)]
+    policy_state: Option<String>,
     group_id: String,
     binding: Binding,
     scope_digest: String,
@@ -106,13 +112,14 @@ impl InstalledScope {
         group: &str,
         scope: &str,
     ) -> Result<Group, LibraryError> {
-        let v = self.declaration(api, owner)?;
+        let store = api.user_data(owner.server, owner.user)?;
+        let v = store.declaration(&self.app, &self.env)?;
         if v["version"].as_u64() != Some(1) {
             return Err(invalid("Unsupported cloud manifest version"));
         }
         let groups: Vec<Group> = serde_json::from_value(v["groups"].clone())?;
         let mut found = groups.into_iter().filter(|g| g.group_id == group);
-        let g = found
+        let mut g = found
             .next()
             .ok_or_else(|| invalid("No applicable cloud binding"))?;
         if found.next().is_some()
@@ -126,6 +133,16 @@ impl InstalledScope {
             || g.binding.platform != self.platform
         {
             return Err(invalid("Cloud scope changed or binding is unsupported"));
+        }
+        if store.policy_v1 {
+            g.enabled &= v["administrativelyEnabled"] == true
+                && v["personalAppEnabled"] == true
+                && matches!(
+                    g.policy_state.as_deref(),
+                    Some("enabledByDefault" | "explicitlyEnabled")
+                )
+                && !g.app_revision.is_empty()
+                && !g.release_revision.is_empty();
         }
         Ok(g)
     }
@@ -220,6 +237,7 @@ impl InstalledScope {
         owner: &Owner,
         g: &Group,
         roots: &BTreeMap<String, PathBuf>,
+        automatic: bool,
     ) -> Result<(), LibraryError> {
         use rusqlite::params;
         owner.check(lib, profile)?;
@@ -229,6 +247,15 @@ impl InstalledScope {
         let unchanged:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM catalog_identity WHERE profile_id=? AND server_id=? AND principal=?)",params![profile.0,owner.server.to_string(),owner.user.to_string()],|r|r.get(0))?;
         if !unchanged {
             return Err(invalid("Account changed during cloud import"));
+        }
+        let fresh:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM cloud_fresh_generations WHERE generation=? AND profile=? AND server=? AND user=?)",params![self.generation,profile.0,owner.server.to_string(),owner.user.to_string()],|r|r.get(0))?;
+        if automatic {
+            let pending:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM cloud_streams s JOIN cloud_jobs j ON j.stream=s.id WHERE server=? AND user=? AND app=? AND group_id=? AND format=?)",params![owner.server.to_string(),owner.user.to_string(),self.app,g.group_id,g.binding.format_id],|r|r.get(0))?;
+            if pending {
+                return Err(invalid(
+                    "Review pending cloud data before registering a new binding",
+                ));
+            }
         }
         for src in &g.binding.sources {
             let path = roots[&src.root].join(&src.path);
@@ -243,9 +270,23 @@ impl InstalledScope {
                     "A previous owner must finish recovering these game files",
                 ));
             }
+            if automatic {
+                let exact:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM cloud_local_owners WHERE path=? AND profile=? AND server=? AND user=?)",params![path,profile.0,owner.server.to_string(),owner.user.to_string()],|r|r.get(0))?;
+                let overlap:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM cloud_local_owners WHERE (path!=? OR profile!=? OR server!=? OR user!=?) AND (path=? OR instr(path||'/',?||'/')=1 OR instr(?||'/',path||'/')=1))",params![path,profile.0,owner.server.to_string(),owner.user.to_string(),path,path,path],|r|r.get(0))?;
+                if overlap
+                    || !(exact
+                        || fresh
+                            && matches!(src.root.as_str(), "install" | "managedAppData")
+                            && super::capture::pristine(&roots[&src.root], &src.path)?)
+                {
+                    return Err(invalid("Review required for local ownership"));
+                }
+            }
             // An explicit transfer invalidates overlapping claims, including a previous
             // owner that registered a parent directory instead of individual files.
-            tx.execute("DELETE FROM cloud_local_owners WHERE (server!=? OR user!=?) AND (path=? OR instr(path||'/',?||'/')=1 OR instr(?||'/',path||'/')=1)",params![owner.server.to_string(),owner.user.to_string(),path,path,path])?;
+            if !automatic {
+                tx.execute("DELETE FROM cloud_local_owners WHERE (server!=? OR user!=?) AND (path=? OR instr(path||'/',?||'/')=1 OR instr(?||'/',path||'/')=1)",params![owner.server.to_string(),owner.user.to_string(),path,path,path])?;
+            }
             tx.execute(
                 "INSERT OR REPLACE INTO cloud_local_owners VALUES(?,?,?,?)",
                 params![
@@ -269,6 +310,23 @@ impl InstalledScope {
                 "Enabled"
             ],
         )?;
+        if automatic {
+            tx.execute(
+                "INSERT OR IGNORE INTO cloud_initial VALUES(?,?,?,?)",
+                params![
+                    self.generation,
+                    owner.server.to_string(),
+                    owner.user.to_string(),
+                    g.group_id
+                ],
+            )?;
+            if capture(&g.binding.sources, roots)?.inventory().is_empty() {
+                tx.execute("UPDATE cloud_streams SET base=NULL,inventory='[]' WHERE server=? AND user=? AND app=? AND group_id=? AND format=?",params![owner.server.to_string(),owner.user.to_string(),self.app,g.group_id,g.binding.format_id])?;
+            }
+        }
+        if !automatic {
+            tx.execute("DELETE FROM cloud_initial WHERE generation=? AND server=? AND user=? AND group_id=?",params![self.generation,owner.server.to_string(),owner.user.to_string(),g.group_id])?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -330,7 +388,7 @@ impl InstalledScope {
                     "Complete the interrupted restore with the original account first",
                 ));
             }
-            self.bind_local(lib, profile, owner, &g, &roots)?;
+            self.bind_local(lib, profile, owner, &g, &roots, false)?;
             return Ok(false);
         }
         let before = capture(&g.binding.sources, &roots)?.inventory();
@@ -346,7 +404,7 @@ impl InstalledScope {
             group,
             format: &g.binding.format_id,
         };
-        self.bind_local(lib, profile, owner, &g, &roots)?;
+        self.bind_local(lib, profile, owner, &g, &roots, false)?;
         lib.stage_cloud_snapshot(profile, owner, &stream, &self.env, scope, &captured)
     }
 }
@@ -426,9 +484,19 @@ impl InstalledScope {
                 db.query_row("SELECT base FROM cloud_streams WHERE id=?", [id], |r| {
                     r.get(0)
                 })?;
-            if base_id.as_deref() == Some(rev) {
+            let local = capture(&g.binding.sources, &roots)?;
+            let base: String = db.query_row(
+                "SELECT inventory FROM cloud_streams WHERE id=?",
+                [id],
+                |r| r.get(0),
+            )?;
+            let base: Vec<Entry> = serde_json::from_str(&base)?;
+            let local_inventory = local.inventory();
+            if base_id.as_deref() == Some(rev) && local_inventory == base {
                 return Ok(());
             }
+            let missing_only = local_inventory.len() < base.len()
+                && local_inventory.iter().all(|entry| base.contains(entry));
             let detail = store.revision(&stream, rev)?;
             let inventory: Vec<Entry> = serde_json::from_value(detail["inventory"].clone())?;
             if inventory.len() > 256 || !inventory.windows(2).all(|e| e[0].name < e[1].name) {
@@ -440,17 +508,12 @@ impl InstalledScope {
                     .insert(e.name.clone(), store.content(&stream, rev, i, e)?)
                     .map_err(invalid)?;
             }
-            let local = capture(&g.binding.sources, &roots)?;
-            let base: String = db.query_row(
-                "SELECT inventory FROM cloud_streams WHERE id=?",
-                [id],
-                |r| r.get(0),
-            )?;
-            let base: Vec<Entry> = serde_json::from_str(&base)?;
-            if !matches!(
-                compare(&base, &local.inventory(), &inventory),
-                Comparison::Equal | Comparison::ApplyCloud
-            ) {
+            if !missing_only
+                && !matches!(
+                    compare(&base, &local.inventory(), &inventory),
+                    Comparison::Equal | Comparison::ApplyCloud
+                )
+            {
                 return Err(invalid(
                     "Local edits must be preserved before applying the cloud head",
                 ));
@@ -559,6 +622,7 @@ fn journal_changes(
 
 #[derive(Clone)]
 pub struct CloudPlay {
+    observed: BTreeMap<String, Vec<crate::api::user_data::Entry>>,
     profile: ServerProfileId,
     owner: Owner,
     release: String,
@@ -579,6 +643,170 @@ impl Library {
         Ok(p.connect(Some(token), p.origin.starts_with("http://"))?)
     }
 
+    pub(super) fn verify_cloud_job(
+        &self,
+        profile: &ServerProfileId,
+        api: &ApiClient,
+        owner: &Owner,
+        stream: &Stream<'_>,
+        request: &crate::api::user_data::Upload,
+        id: i64,
+    ) -> Result<(), LibraryError> {
+        let local = self.cloud_installation(profile, &request.env.release_id)?;
+        let recorded: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM cloud_job_generations WHERE stream=? AND generation=?)",
+            rusqlite::params![id, local.generation],
+            |r| r.get(0),
+        )?;
+        if !recorded
+            || local.app != stream.app
+            || local.env.host_platform != request.env.host_platform
+            || local.env.runtime != request.env.runtime
+        {
+            return Err(invalid(
+                "Review required: pending snapshot belongs to a different or unverified installation",
+            ));
+        }
+        let g = local.group(api, owner, stream.group, &request.scope_digest)?;
+        if !g.enabled || g.binding.format_id != stream.format {
+            return Err(invalid(
+                "Cloud synchronization disabled for pending snapshot",
+            ));
+        }
+        local.owns(
+            self,
+            profile,
+            owner,
+            &g,
+            &local.roots(self, profile, owner, &g)?,
+        )?;
+        self.check_client_epoch(profile, api)
+    }
+    fn discover_cloud_bindings(
+        &mut self,
+        profile: &ServerProfileId,
+        api: &ApiClient,
+        release: &str,
+    ) -> Result<(), LibraryError> {
+        use rusqlite::params;
+        self.check_client_epoch(profile, api)?;
+        let owner = Owner::current(self, profile)?;
+        let store = api.user_data(owner.server, owner.user)?;
+        if !store.policy_v1 {
+            return Ok(());
+        }
+        let local = self.cloud_installation(profile, release)?;
+        let declaration = store.declaration(&local.app, &local.env)?;
+        let available = declaration["administrativelyEnabled"] == true
+            && declaration["personalAppEnabled"] == true;
+        let groups: Vec<Group> = serde_json::from_value(declaration["groups"].clone())?;
+        let _lock = self.manifest_lifecycle_lock()?;
+        local.idle(self)?;
+        if self.cloud_installation(profile, release)?.generation != local.generation {
+            return Err(invalid("Installation changed during discovery"));
+        }
+        self.check_client_epoch(profile, api)?;
+        // Invalidate cached capture consent even when the Server omits a former group.
+        // A stored plan may allow offline capture, but never authorizes an upload.
+        let cached = self
+            .conn
+            .prepare("SELECT plan FROM cloud_bindings WHERE generation=? AND server=? AND user=?")?
+            .query_map(
+                params![
+                    local.generation,
+                    owner.server.to_string(),
+                    owner.user.to_string()
+                ],
+                |row| row.get::<_, String>(0),
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        for plan in cached {
+            let mut old: Group = serde_json::from_str(&plan)?;
+            let current = groups
+                .iter()
+                .find(|g| g.group_id == old.group_id && g.scope_digest == old.scope_digest);
+            let enabled = available
+                && current.is_some_and(|g| {
+                    g.enabled
+                        && matches!(
+                            g.policy_state.as_deref(),
+                            Some("enabledByDefault" | "explicitlyEnabled")
+                        )
+                        && g.binding.id == old.binding.id
+                        && !g.app_revision.is_empty()
+                        && !g.release_revision.is_empty()
+                });
+            if old.enabled != enabled {
+                old.enabled = enabled;
+                self.conn.execute("UPDATE cloud_bindings SET plan=?, last_status=? WHERE generation=? AND server=? AND user=? AND group_id=?",params![serde_json::to_string(&old)?,if enabled {"Enabled"} else {"Disabled"},local.generation,owner.server.to_string(),owner.user.to_string(),old.group_id])?;
+            }
+        }
+        if declaration["personalAppEnabled"] == false {
+            // The Server discards incomplete stages on opt-out. A retained conflict
+            // is a published alternative and remains available for explicit review.
+            self.conn.execute("DELETE FROM cloud_jobs WHERE alternative IS NULL AND stream IN (SELECT id FROM cloud_streams WHERE server=? AND user=? AND app=?)",params![owner.server.to_string(),owner.user.to_string(),local.app])?;
+        }
+        if !available {
+            return Ok(());
+        }
+        for group in groups {
+            if !group.enabled
+                || !matches!(
+                    group.policy_state.as_deref(),
+                    Some("enabledByDefault" | "explicitlyEnabled")
+                )
+            {
+                continue;
+            }
+            let g = local.group(api, &owner, &group.group_id, &group.scope_digest)?;
+            if !g.enabled || g.app_revision.is_empty() || g.release_revision.is_empty() {
+                continue;
+            }
+            let saved:bool=self.conn.query_row("SELECT EXISTS(SELECT 1 FROM cloud_bindings WHERE generation=? AND server=? AND user=? AND group_id=? AND digest=?)",params![local.generation,owner.server.to_string(),owner.user.to_string(),g.group_id,g.scope_digest],|r|r.get(0))?;
+            if saved {
+                continue;
+            }
+            let roots = local.roots(self, profile, &owner, &g)?;
+            self.check_client_epoch(profile, api)?;
+            match local.bind_local(self, profile, &owner, &g, &roots, true) {
+                Ok(()) => {}
+                Err(LibraryError::Invalid(_)) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+    pub(crate) fn discover_cloud_after_reconnect(
+        &mut self,
+        profile: &ServerProfileId,
+        api: &ApiClient,
+    ) -> Result<(), LibraryError> {
+        let releases=self.conn.prepare("SELECT release_id FROM release_installations WHERE profile_id=? AND active_generation IS NOT NULL")?.query_map([&profile.0],|r|r.get::<_,String>(0))?.collect::<Result<Vec<_>,_>>()?;
+        let owner = Owner::current(self, profile)?;
+        for release in releases {
+            if self
+                .discover_cloud_bindings(profile, api, &release)
+                .is_err()
+            {
+                continue;
+            }
+            let local = self.cloud_installation(profile, &release)?;
+            let pending=self.conn.prepare("SELECT s.group_id,s.format FROM cloud_streams s JOIN cloud_jobs j ON j.stream=s.id JOIN cloud_job_generations g ON g.stream=j.stream WHERE g.generation=? AND s.server=? AND s.user=? AND j.blocked IS NULL AND j.alternative IS NULL")?.query_map(rusqlite::params![local.generation,owner.server.to_string(),owner.user.to_string()],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?.collect::<Result<Vec<_>,_>>()?;
+            for (group, format) in pending {
+                let _ = self.resume_cloud_upload(
+                    profile,
+                    api,
+                    &owner,
+                    &Stream {
+                        app: &local.app,
+                        group: &group,
+                        format: &format,
+                    },
+                );
+            }
+        }
+        Ok(())
+    }
     pub fn cloud_before_play(
         &mut self,
         profile: &ServerProfileId,
@@ -588,28 +816,32 @@ impl Library {
         let Some((server, user)) = self.personal_owner(profile)? else {
             return Ok(None);
         };
+        if let Ok(api) = self.cloud_connection(profile) {
+            let _ = self.discover_cloud_bindings(profile, &api, release);
+        }
         let saved:bool=self.conn.query_row("SELECT EXISTS(SELECT 1 FROM cloud_bindings b JOIN installation_generations g ON g.id=b.generation JOIN release_installations i ON i.id=g.installation_id AND i.active_generation=g.id WHERE b.profile=? AND i.release_id=? AND b.server=? AND b.user=?)",params![profile.0,release,server,user],|r|r.get(0))?;
         if !saved {
             return Ok(None);
         }
         let owner = Owner::current(self, profile)?;
         let local = self.cloud_installation(profile, release)?;
-        let play = CloudPlay {
+        let mut play = CloudPlay {
+            observed: BTreeMap::new(),
             profile: profile.clone(),
             generation: local.generation.clone(),
             epoch: self.profile(profile)?.epoch,
             release: release.into(),
             owner,
         };
-        self.cloud_play_sync(&play, false)?;
+        self.cloud_play_sync(&mut play, false)?;
         Ok(Some(play))
     }
 
-    pub fn cloud_after_exit(&mut self, play: CloudPlay) -> Result<(), LibraryError> {
-        self.cloud_play_sync(&play, true)
+    pub fn cloud_after_exit(&mut self, mut play: CloudPlay) -> Result<(), LibraryError> {
+        self.cloud_play_sync(&mut play, true)
     }
 
-    fn cloud_play_sync(&mut self, play: &CloudPlay, after: bool) -> Result<(), LibraryError> {
+    fn cloud_play_sync(&mut self, play: &mut CloudPlay, after: bool) -> Result<(), LibraryError> {
         use rusqlite::params;
         let profile = &play.profile;
         let owner = &play.owner;
@@ -635,6 +867,7 @@ impl Library {
         };
         for plan in plans {
             let mut cached: Group = serde_json::from_str(&plan)?;
+            self.conn.execute("UPDATE cloud_bindings SET last_status='Synchronizing' WHERE profile=? AND generation=? AND server=? AND user=? AND group_id=?",params![profile.0,play.generation,owner.server.to_string(),owner.user.to_string(),cached.group_id])?;
             let result = (|| -> Result<&'static str, LibraryError> {
                 if cached.env.release_id != local.env.release_id
                     || cached.env.runtime != local.env.runtime
@@ -685,6 +918,12 @@ impl Library {
                     }
                 }
                 if after {
+                    let initial:bool=self.conn.query_row("SELECT EXISTS(SELECT 1 FROM cloud_initial WHERE generation=? AND server=? AND user=? AND group_id=?)",params![local.generation,owner.server.to_string(),owner.user.to_string(),g.group_id],|r|r.get(0))?;
+                    if initial {
+                        return Err(invalid(
+                            "Review required before publishing independent local progress",
+                        ));
+                    }
                     let _lock = self.manifest_lifecycle_lock()?;
                     local.idle(self)?;
                     let snapshot = capture(&g.binding.sources, &roots)?;
@@ -694,6 +933,24 @@ impl Library {
                         return Err(invalid("Game data is still changing"));
                     }
                     local.owns(self, profile, owner, &g, &roots)?;
+                    let observed = play.observed.get(&g.group_id).ok_or_else(|| {
+                        invalid("Review required before publishing files not checked before launch")
+                    })?;
+                    if let Some(id) = super::state::stream_id(&self.conn, owner, &stream)? {
+                        let base: String = self.conn.query_row(
+                            "SELECT inventory FROM cloud_streams WHERE id=?",
+                            [id],
+                            |r| r.get(0),
+                        )?;
+                        let base: Vec<crate::api::user_data::Entry> = serde_json::from_str(&base)?;
+                        if snapshot
+                            .deleted_from(&base)
+                            .iter()
+                            .any(|key| !observed.iter().any(|entry| entry.name == *key))
+                        {
+                            return Err(invalid("Review required for files missing before launch"));
+                        }
+                    }
                     self.stage_cloud_snapshot(
                         profile,
                         owner,
@@ -716,15 +973,28 @@ impl Library {
                     {
                         local.pull_head(self, profile, api, owner, &g.group_id, &g.scope_digest)?;
                     }
-                    Ok("Synchronized")
-                } else {
-                    Ok("Offline")
+                    if !after {
+                        self.conn.execute("DELETE FROM cloud_initial WHERE generation=? AND server=? AND user=? AND group_id=?",params![local.generation,owner.server.to_string(),owner.user.to_string(),g.group_id])?;
+                    }
                 }
+                if !after {
+                    let _lease = self.manifest_lifecycle_lock()?;
+                    local.idle(self)?;
+                    play.observed.insert(
+                        g.group_id.clone(),
+                        capture(&g.binding.sources, &roots)?.inventory(),
+                    );
+                }
+                Ok(if connection.is_some() {
+                    "Synced"
+                } else {
+                    "Offline pending"
+                })
             })();
             let group = serde_json::from_str::<Group>(&plan)?.group_id;
             let state = match &result {
                 Ok(status) => status.to_string(),
-                Err(e) => e.to_string(),
+                Err(e) => format!("Error · {e}"),
             };
             self.conn.execute("UPDATE cloud_bindings SET last_status=? WHERE profile=? AND generation=? AND server=? AND user=? AND group_id=?",params![state,profile.0,play.generation,owner.server.to_string(),owner.user.to_string(),group])?;
             if after {
@@ -763,6 +1033,9 @@ impl Library {
 pub enum CloudAction {
     #[default]
     Inspect,
+    AppPolicy {
+        enabled: bool,
+    },
     Rollback,
     Enable {
         group: String,
@@ -794,6 +1067,41 @@ pub enum CloudAction {
     },
 }
 impl Library {
+    pub fn device_cloud_panel(
+        &mut self,
+        profile: &ServerProfileId,
+        memory_token: Option<String>,
+        user: &str,
+        app: &str,
+        action: CloudAction,
+    ) -> Result<Value, LibraryError> {
+        let p = self.profile(profile)?;
+        let connection = match memory_token {
+            Some(token) => p
+                .connect(Some(token), p.origin.starts_with("http://"))
+                .map_err(Into::into),
+            None => self.cloud_connection(profile),
+        };
+        let inspect = matches!(action, CloudAction::Inspect);
+        match connection.and_then(|api| self.cloud_panel(profile, &api, user, app, action)) {
+            Err(LibraryError::Api(crate::api::ApiError::Transport(_))) if inspect => {
+                let owner = Owner::current(self, profile)?;
+                if owner.user.to_string() != user {
+                    return Err(invalid("Account changed"));
+                }
+                self.require_catalog_entry(profile, "apps", app)?;
+                let mut statement=self.conn.prepare("SELECT b.group_id,b.last_status,EXISTS(SELECT 1 FROM cloud_streams s JOIN cloud_jobs j ON j.stream=s.id JOIN cloud_job_generations g ON g.stream=s.id WHERE g.generation=b.generation AND s.server=b.server AND s.user=b.user AND s.app=i.app_id AND s.group_id=b.group_id) FROM cloud_bindings b JOIN release_installations i ON i.active_generation=b.generation WHERE b.profile=? AND b.server=? AND b.user=? AND i.app_id=?")?;
+                let groups=statement.query_map(rusqlite::params![profile.0,owner.server.to_string(),user,app],|row|{
+                    let group:String=row.get(0)?;
+                    let status:String=row.get(1)?;
+                    let pending:bool=row.get(2)?;
+                    Ok(serde_json::json!({"groupId":group,"title":group,"scopeDigest":"","localStatus":if pending && status!="Conflict" {"Offline pending"} else {&status},"pending":pending,"enabled":false,"binding":{"status":"offline","sources":[]},"history":[]}))
+                })?.collect::<Result<Vec<_>,_>>()?;
+                Ok(serde_json::json!({"offline":true,"groups":groups}))
+            }
+            other => other,
+        }
+    }
     pub fn cloud_panel(
         &mut self,
         profile: &ServerProfileId,
@@ -817,6 +1125,11 @@ impl Library {
         let local = self.cloud_installation(profile, release)?;
         match action {
             CloudAction::Inspect => {}
+            CloudAction::AppPolicy { enabled } => {
+                api.user_data(owner.server, owner.user)?
+                    .app_policy(app, enabled)?;
+                self.discover_cloud_bindings(profile, api, release)?;
+            }
             CloudAction::Rollback => {
                 api.user_data(owner.server, owner.user)?;
                 let _lock = self.manifest_lifecycle_lock()?;
@@ -961,6 +1274,8 @@ impl Library {
         }
         let mut plans = local.declaration(api, &owner)?;
         plans["interrupted"]=json!(self.conn.query_row("SELECT EXISTS(SELECT 1 FROM cloud_apply a JOIN cloud_streams s ON a.stream=s.id WHERE a.generation=? AND s.server=? AND s.user=? AND s.app=?)",params![local.generation,owner.server.to_string(),user,app],|r|r.get::<_,bool>(0))?);
+        let available =
+            plans["administrativelyEnabled"] != false && plans["personalAppEnabled"] != false;
         let groups = plans["groups"]
             .as_array_mut()
             .ok_or_else(|| invalid("Invalid declaration response"))?;
@@ -972,11 +1287,22 @@ impl Library {
                 group: &g.group_id,
                 format: &g.binding.format_id,
             };
-            plan["head"] = store.head(&stream)?["head"].clone();
-            plan["history"] = store.history(&stream)?["items"].clone();
+            if available {
+                plan["head"] = store.head(&stream)?["head"].clone();
+                plan["history"] = store.history(&stream)?["items"].clone();
+            } else {
+                plan["head"] = Value::Null;
+                plan["history"] = json!([]);
+            }
             let status:Option<String>=self.conn.query_row("SELECT last_status FROM cloud_bindings WHERE profile=? AND generation=? AND server=? AND user=? AND group_id=?",params![profile.0,local.generation,owner.server.to_string(),user,g.group_id],|r|r.get(0)).optional()?;
-            plan["localStatus"] =
-                json!(status.unwrap_or_else(|| "Local ownership unconfirmed".into()));
+            plan["localStatus"] = json!(match g.policy_state.as_deref() {
+                Some("reviewRequired") => "Review required".to_owned(),
+                Some("unsupported") => "Unsupported".to_owned(),
+                Some("disabledByUser" | "disabledByAdministrator" | "disabledByDefault") =>
+                    "Disabled".to_owned(),
+                _ if !g.enabled => "Disabled".to_owned(),
+                _ => status.unwrap_or_else(|| "Review required".to_owned()),
+            });
             if let Some(id) = super::state::stream_id(&self.conn, &owner, &stream)? {
                 let pending: Option<Option<String>> = self
                     .conn
@@ -986,6 +1312,9 @@ impl Library {
                         |r| r.get(0),
                     )
                     .optional()?;
+                if g.enabled && pending.as_ref().is_some_and(Option::is_some) {
+                    plan["localStatus"] = json!("Conflict");
+                }
                 plan["pending"] = json!(pending.is_some());
                 plan["alternative"] = json!(pending.flatten());
             }

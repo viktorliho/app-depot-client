@@ -1199,11 +1199,15 @@ fn operation(
             app,
             action,
         } => {
-            let report = (|| {
-                let p = lib.profile(&profile).map_err(|e| e.to_string())?;
-                lib.cloud_panel(&profile, &client(&p, memory)?, &user, &app, action)
-                    .map_err(|e| e.to_string())
-            })();
+            let report = lib
+                .device_cloud_panel(
+                    &profile,
+                    memory.get(&profile.0).cloned(),
+                    &user,
+                    &app,
+                    action,
+                )
+                .map_err(|e| e.to_string());
             send(tx, ctx, Event::Cloud(profile, user, app, report));
         }
         Command::Preference {

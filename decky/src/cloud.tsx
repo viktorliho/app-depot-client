@@ -7,8 +7,8 @@ type Group = {
   binding: {status: string; sources: {root: string; path: string; type: string; include?: string[]; exclude?: string[]; depth?:number; files?: string[]; properties?: {section:string;key:string}[]}[]};
   localStatus: string; head: Revision | null; history: Revision[];
 };
-export type CloudReport = {groups: Group[]; interrupted?:boolean};
-export type CloudAction = {action: string; group?:string; scope?:string; head?:string; source?:string; decision?:string; key?:string};
+export type CloudReport = {groups: Group[]; offline?:boolean; personalAppEnabled?:boolean; administrativelyEnabled?:boolean; interrupted?:boolean};
+export type CloudAction = {action: string; enabled?:boolean; group?:string; scope?:string; head?:string; source?:string; decision?:string; key?:string};
 
 export function CloudSaves({request}:{request:(action:CloudAction)=>Promise<CloudReport>}) {
   const [data,setData]=useState<CloudReport>();
@@ -25,15 +25,17 @@ export function CloudSaves({request}:{request:(action:CloudAction)=>Promise<Clou
   return <>
     <PanelSectionRow><ButtonItem disabled={busy} onClick={()=>void run({action:'inspect'})}>{busy?'Checking Cloud Saves…':'Cloud Saves'}</ButtonItem></PanelSectionRow>
     {message&&<PanelSectionRow>{message}</PanelSectionRow>}
+    {data?.personalAppEnabled!==undefined&&<PanelSectionRow><ButtonItem disabled={busy} onClick={()=>void run({action:'appPolicy',enabled:!data.personalAppEnabled})}>{data.personalAppEnabled?'Disable Cloud Saves for this app':'Re-enable Cloud Saves for this app'}</ButtonItem></PanelSectionRow>}
     {data?.interrupted&&<PanelSectionRow><ButtonItem disabled={busy} onClick={()=>confirm('Undo interrupted restore?','Restore local files from before this operation.',{action:'rollback'})}>Undo interrupted restore</ButtonItem></PanelSectionRow>}
-    {data?.groups.length===0&&<PanelSectionRow>No applicable save groups for the installed build.</PanelSectionRow>}
+    {data?.offline&&<PanelSectionRow>Offline · Last known local status</PanelSectionRow>}
+    {!data?.offline&&data?.groups.length===0&&<PanelSectionRow>No applicable save groups for the installed build.</PanelSectionRow>}
     {data?.groups.map(g=>{
       const target={group:g.groupId,scope:g.scopeDigest};
       const sources=g.binding.sources.map(s=>[s.root+'/'+s.path,s.type,...(s.depth===undefined?[]:[`Depth ${s.depth}`]),...(s.exclude??[]).map(x=>`Exclude ${x}`),...(s.files??s.include??s.properties?.map(p=>p.section+'/'+p.key)??[])].join(' · ')).join('\n');
       return <React.Fragment key={g.groupId}>
-        <PanelSectionRow>{g.title} · {g.enabled?g.localStatus:g.binding.status==='approved'?'Disabled':'Candidate'}{g.pending?' · Upload pending':''}</PanelSectionRow>
-        {g.binding.status==='approved'&&<PanelSectionRow><ButtonItem disabled={busy} onClick={()=>confirm(g.enabled?'Disable Cloud Saves':'Enable Cloud Saves',sources,{...target,action:g.enabled?'disable':'enable'})}>{g.enabled?'Disable':'Review and enable'}</ButtonItem></PanelSectionRow>}
-        {g.enabled&&<>
+        <PanelSectionRow>{g.title} · {g.localStatus}{g.pending?' · Upload pending':''}</PanelSectionRow>
+        {data?.administrativelyEnabled!==false&&data?.personalAppEnabled!==false&&g.binding.status==='approved'&&<PanelSectionRow><ButtonItem disabled={busy} onClick={()=>confirm(g.enabled?'Disable Cloud Saves':'Enable Cloud Saves',sources,{...target,action:g.enabled?'disable':'enable'})}>{g.enabled?'Disable':'Review and enable'}</ButtonItem></PanelSectionRow>}
+        {!data?.offline&&data?.administrativelyEnabled!==false&&data?.personalAppEnabled!==false&&g.enabled&&<>
           {g.pending&&<PanelSectionRow><ButtonItem disabled={busy} onClick={()=>void run({...target,action:'retry'})}>Retry pending upload</ButtonItem></PanelSectionRow>}
           <PanelSectionRow><ButtonItem disabled={busy} onClick={()=>confirm('Import local data into this account?',sources,{...target,action:'import'})}>Import local saves</ButtonItem></PanelSectionRow>
           {g.head&&<PanelSectionRow><ButtonItem disabled={busy} onClick={()=>confirm('Apply current cloud revision?',sources,{...target,action:'pull'})}>Apply cloud saves</ButtonItem></PanelSectionRow>}

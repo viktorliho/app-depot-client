@@ -56,11 +56,24 @@ impl Desktop {
                         CloudAction::Rollback,
                     ));
                 }
+                if let Some(enabled) = report["personalAppEnabled"].as_bool() {
+                    let label = if enabled {
+                        "Disable Cloud Saves for this app"
+                    } else {
+                        "Re-enable Cloud Saves for this app"
+                    };
+                    if ui.button(label).clicked() {
+                        panel.confirm =
+                            Some((label.into(), CloudAction::AppPolicy { enabled: !enabled }));
+                    }
+                }
                 let groups = report["groups"]
                     .as_array()
                     .map(Vec::as_slice)
                     .unwrap_or_default();
-                if groups.is_empty() {
+                if report["offline"] == true {
+                    ui.label("Offline · Last known local status");
+                } else if groups.is_empty() {
                     ui.label("No applicable save groups for this build.");
                 }
                 for g in groups {
@@ -77,6 +90,7 @@ impl Desktop {
                         if g["pending"] == true {
                             ui.label("Upload pending");
                         }
+                        if report["offline"]==true || report["administrativelyEnabled"]==false || report["personalAppEnabled"]==false{return;}
                         if g["binding"]["status"] != "approved" {
                             ui.label("Candidate binding");
                             return;

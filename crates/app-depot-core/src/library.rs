@@ -506,6 +506,9 @@ impl Library {
         if version < 10 {
             conn.execute_batch(crate::user_data::state::MIGRATE_V10)?;
         }
+        conn.execute_batch("CREATE TABLE IF NOT EXISTS cloud_fresh_generations(generation TEXT PRIMARY KEY REFERENCES installation_generations(id) ON DELETE CASCADE, profile TEXT NOT NULL,server TEXT NOT NULL,user TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS cloud_initial(generation TEXT NOT NULL,server TEXT NOT NULL,user TEXT NOT NULL,group_id TEXT NOT NULL, PRIMARY KEY(generation,server,user,group_id));
+        CREATE TABLE IF NOT EXISTS cloud_job_generations(stream INTEGER PRIMARY KEY REFERENCES cloud_jobs(stream) ON DELETE CASCADE,generation TEXT NOT NULL);")?;
         conn.execute_batch("CREATE TABLE IF NOT EXISTS cloud_decision_deletions(stream INTEGER PRIMARY KEY REFERENCES cloud_streams(id),revision TEXT NOT NULL,keys_json TEXT NOT NULL);CREATE TABLE IF NOT EXISTS cloud_rollback(stream INTEGER PRIMARY KEY REFERENCES cloud_apply(stream) ON DELETE CASCADE)")?;
         conn.execute_batch("CREATE TABLE IF NOT EXISTS release_history_order(profile_id TEXT NOT NULL, release_id TEXT NOT NULL, position INTEGER NOT NULL, PRIMARY KEY(profile_id,release_id), FOREIGN KEY(profile_id,release_id) REFERENCES releases(profile_id,id) ON DELETE CASCADE)")?;
         #[cfg(windows)]
@@ -736,6 +739,10 @@ impl Library {
         tx: &rusqlite::Transaction<'_>,
         id: &ServerProfileId,
     ) -> Result<(), LibraryError> {
+        tx.execute(
+            "DELETE FROM cloud_fresh_generations WHERE profile=?",
+            [&id.0],
+        )?;
         tx.execute("DELETE FROM cloud_local_owners WHERE profile=?", [&id.0])?;
         tx.execute("INSERT INTO catalog_identity(profile_id,epoch) VALUES(?1,1) ON CONFLICT(profile_id) DO UPDATE SET principal=NULL,epoch=epoch+1",[&id.0])?;
         tx.execute("UPDATE download_jobs SET state='Paused',auto_resume=0 WHERE profile_id=?1 AND state IN ('Queued','Downloading','FetchingInventory','Verifying','Paused')",[&id.0])?;
@@ -1283,6 +1290,19 @@ impl Library {
         }
         tx.execute("UPDATE profiles SET last_sync=?2,last_connection=?2,capabilities_json=?3,connection_status='connected',compatibility_json=?4 WHERE id=?1", params![id.0,time,serde_json::to_string(&fetched.capabilities)?,serde_json::to_string(&fetched.capabilities.incompatibilities())?])?;
         tx.commit()?;
+        #[cfg(any(windows, target_os = "linux"))]
+        if fetched
+            .capabilities
+            .unknown
+            .get("userDataPolicyVersion")
+            .and_then(serde_json::Value::as_u64)
+            == Some(1)
+            && fetched.owner.1.is_some()
+        {
+            let mut verified = client.clone();
+            verified.profile_epoch = Some((id.clone(), self.profile(id)?.epoch));
+            let _ = self.discover_cloud_after_reconnect(id, &verified);
+        }
         Ok(SyncSummary {
             apps: fetched.apps.len(),
             releases: fetched.releases.len(),

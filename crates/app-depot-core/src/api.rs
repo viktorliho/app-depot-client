@@ -69,6 +69,7 @@ fn problem_label(problem: &Option<Problem>) -> String {
     }
 }
 
+#[derive(Clone)]
 pub struct ApiClient {
     pub(crate) profile_epoch: Option<(crate::ServerProfileId, Option<i64>)>,
     base: Url,

@@ -118,6 +118,13 @@ impl Library {
         tx.execute("INSERT INTO cloud_streams(server,user,app,group_id,format) VALUES (?,?,?,?,?) ON CONFLICT DO NOTHING",params![owner.server.to_string(),owner.user.to_string(),stream.app,stream.group,stream.format])?;
         let id =
             stream_id(&tx, owner, stream)?.ok_or_else(|| invalid("Missing local cloud stream"))?;
+        let generation:Option<String>=tx.query_row("SELECT i.active_generation FROM release_installations i JOIN cloud_bindings b ON b.generation=i.active_generation WHERE i.profile_id=? AND i.release_id=? AND i.app_id=? AND b.server=? AND b.user=? AND b.group_id=? AND b.digest=?",params![profile.0,env.release_id,stream.app,owner.server.to_string(),owner.user.to_string(),stream.group,scope],|r|r.get(0)).optional()?;
+        let stale:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM cloud_jobs j LEFT JOIN cloud_job_generations g USING(stream) WHERE j.stream=? AND g.generation IS NOT ?)",params![id,generation],|r|r.get(0))?;
+        if stale {
+            return Err(invalid(
+                "Review pending snapshot from another installation generation",
+            ));
+        }
         let (base, inv): (Option<String>, String) = tx.query_row(
             "SELECT base,inventory FROM cloud_streams WHERE id=?",
             [id],
@@ -174,6 +181,12 @@ impl Library {
                 "INSERT INTO cloud_jobs(stream,request_key,request) VALUES(?,?,?)",
                 params![id, Uuid::new_v4().to_string(), serialized],
             )?;
+            if let Some(generation) = generation {
+                tx.execute(
+                    "INSERT INTO cloud_job_generations VALUES(?,?)",
+                    params![id, generation],
+                )?;
+            }
             "INSERT INTO cloud_job_entries(stream,ordinal,bytes) VALUES(?,?,?)"
         };
         for (ordinal, entry) in request.inventory.iter().enumerate() {
@@ -220,6 +233,8 @@ impl Library {
             return Err(invalid("Review the preserved cloud conflict"));
         }
         let request: Upload = serde_json::from_str(&request)?;
+        #[cfg(any(target_os = "linux", windows))]
+        self.verify_cloud_job(profile, api, owner, stream, &request, id)?;
         let verify = || {
             self.check_client_epoch(profile, api)?;
             owner.check(self, profile)
@@ -240,6 +255,7 @@ impl Library {
         if let Some(reason) = blocked {
             return Err(invalid(&reason));
         }
+        let mut handle_received = false;
         let transfer = (|| -> Result<Publication, LibraryError> {
             let prepared = store.prepare(
                 stream,
@@ -247,6 +263,7 @@ impl Library {
                     .map_err(|_| invalid("Invalid stored request key"))?,
                 &request,
             )?;
+            handle_received = true;
             for i in prepared.missing {
                 verify()?;
                 let bytes:Vec<u8>=self.conn.query_row("SELECT bytes FROM cloud_job_entries JOIN cloud_jobs USING(stream) WHERE stream=? AND ordinal=? AND request_key=?",params![id,i,key],|r|r.get(0))?;
@@ -262,6 +279,31 @@ impl Library {
             Ok(store.commit(stream, &prepared.upload_id)?)
         })();
         let publication = match transfer {
+            #[cfg(any(windows, target_os = "linux"))]
+            Err(LibraryError::Api(crate::api::ApiError::Http { status: 404, .. }))
+                if handle_received =>
+            {
+                self.verify_cloud_job(profile, api, owner, stream, &request, id)?;
+                store.head(stream)?;
+                store.history(stream)?;
+                self.conn.execute("UPDATE cloud_jobs SET request_key=?,attempted=0 WHERE stream=? AND request_key=?",params![Uuid::new_v4().to_string(),id,key])?;
+                return Err(invalid(
+                    "Server invalidated the upload. Local snapshot retained for a fresh transfer.",
+                ));
+            }
+            Err(LibraryError::Api(crate::api::ApiError::Http {
+                status: 409,
+                problem: Some(problem),
+            })) if matches!(problem.code.as_str(), "sync_disabled" | "scope_changed") => {
+                // Obtain the current declaration before showing a policy failure. Keep
+                // the immutable local request separate from any subsequent consent.
+                store.declaration(stream.app, &request.env)?;
+                return Err(invalid(if problem.code == "sync_disabled" {
+                    "Disabled"
+                } else {
+                    "Review required: cloud scope changed"
+                }));
+            }
             Err(e @ LibraryError::Api(crate::api::ApiError::Http { status: 507, .. })) => {
                 self.conn.execute(
                     "UPDATE cloud_jobs SET blocked=? WHERE stream=? AND request_key=?",

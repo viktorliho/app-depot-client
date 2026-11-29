@@ -151,6 +151,32 @@ fn open(root: &Path, relative: &str, dir: bool) -> Result<File, LibraryError> {
 fn open(_: &Path, _: &str, _: bool) -> Result<File, LibraryError> {
     Err(invalid("Unsupported cloud filesystem"))
 }
+#[cfg(any(target_os = "linux", windows))]
+pub(super) fn pristine(root: &Path, relative: &str) -> Result<bool, LibraryError> {
+    #[cfg(target_os = "linux")]
+    let directory = open(root, relative, true);
+    #[cfg(windows)]
+    let directory =
+        crate::windows_fs::cloud_directory_chain(&root.join(relative)).map_err(LibraryError::from);
+    let handle = match directory {
+        Ok(dir) => dir,
+        Err(LibraryError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+        Err(LibraryError::Io(e)) if e.kind() == std::io::ErrorKind::NotADirectory => {
+            return Ok(false);
+        }
+        Err(e) => return Err(e),
+    };
+    #[cfg(target_os = "linux")]
+    let anchored = {
+        use std::os::fd::AsRawFd;
+        PathBuf::from(format!("/proc/self/fd/{}", handle.as_raw_fd()))
+    };
+    #[cfg(windows)]
+    let anchored = root.join(relative);
+    let empty = std::fs::read_dir(anchored)?.next().transpose()?.is_none();
+    drop(handle);
+    Ok(empty)
+}
 fn optional<T>(result: Result<T, LibraryError>) -> Result<Option<T>, LibraryError> {
     match result {
         Err(LibraryError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),

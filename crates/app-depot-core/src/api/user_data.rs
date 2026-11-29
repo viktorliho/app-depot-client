@@ -61,6 +61,7 @@ pub enum Publication {
 
 pub struct DeviceStore<'a> {
     api: &'a ApiClient,
+    pub policy_v1: bool,
 }
 impl ApiClient {
     pub fn user_data(&self, server: Uuid, user: Uuid) -> Result<DeviceStore<'_>, ApiError> {
@@ -79,7 +80,14 @@ impl ApiClient {
         if me.user_id.parse() != Ok(user) || !matches!(me.session, Session::Device { .. }) {
             return Err(ApiError::Authorization(None));
         }
-        Ok(DeviceStore { api: self })
+        Ok(DeviceStore {
+            api: self,
+            policy_v1: caps
+                .unknown
+                .get("userDataPolicyVersion")
+                .and_then(Value::as_u64)
+                == Some(1),
+        })
     }
 }
 
@@ -136,6 +144,18 @@ impl DeviceStore<'_> {
         self.api.read_url(&url).map(|(v, _)| v)
     }
 
+    pub fn app_policy(&self, app: &str, enabled: bool) -> Result<(), ApiError> {
+        if !self.policy_v1 {
+            return Err(ApiError::Incompatible(
+                "Personal App policy unavailable".into(),
+            ));
+        }
+        no_content(
+            self.request("PUT", &["me", "user-data", "apps", app, "policy"])?
+                .set("Content-Type", "application/json")
+                .send_string(&json!({"enabled":enabled}).to_string()),
+        )
+    }
     pub fn grant(
         &self,
         app: &str,
