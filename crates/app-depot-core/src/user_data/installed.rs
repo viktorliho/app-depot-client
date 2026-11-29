@@ -191,6 +191,14 @@ impl InstalledScope {
         owner: &Owner,
         g: &Group,
     ) -> Result<BTreeMap<String, PathBuf>, LibraryError> {
+        let generation_root = lib.paths.content.join("apps").join(&self.generation);
+        if self.root != generation_root.join("payload") {
+            return Err(invalid("Installation payload path changed"));
+        }
+        #[cfg(target_os = "linux")]
+        crate::materialization::verify_linux_marker(&generation_root, &self.generation)?;
+        #[cfg(windows)]
+        crate::windows_fs::installation_chain(&generation_root, &self.generation)?;
         #[cfg(target_os = "linux")]
         let prefix = if self.env.runtime != "native" {
             Some(
@@ -264,7 +272,7 @@ impl InstalledScope {
                 .ok_or_else(|| invalid("Unsupported source path"))?
                 .replace(std::path::MAIN_SEPARATOR, "/")
                 .to_ascii_lowercase();
-            let reserved:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM (SELECT lower(replace(c.root,char(92),'/')||'/'||c.relative) AS destination FROM cloud_changes c JOIN cloud_streams s ON s.id=c.stream WHERE s.server!=? OR s.user!=?) WHERE destination=? OR instr(destination||'/',?||'/')=1 OR instr(?||'/',destination||'/')=1)",params![owner.server.to_string(),owner.user.to_string(),path,path,path],|r|r.get(0))?;
+            let reserved:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM (SELECT lower(replace(c.root,char(92),'/')||'/'||c.relative) AS destination FROM cloud_changes c JOIN cloud_streams s ON s.id=c.stream WHERE ? OR s.server!=? OR s.user!=?) WHERE destination=? OR instr(destination||'/',?||'/')=1 OR instr(?||'/',destination||'/')=1)",params![automatic,owner.server.to_string(),owner.user.to_string(),path,path,path],|r|r.get(0))?;
             if reserved {
                 return Err(invalid(
                     "A previous owner must finish recovering these game files",
@@ -275,9 +283,8 @@ impl InstalledScope {
                 let overlap:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM cloud_local_owners WHERE (path!=? OR profile!=? OR server!=? OR user!=?) AND (path=? OR instr(path||'/',?||'/')=1 OR instr(?||'/',path||'/')=1))",params![path,profile.0,owner.server.to_string(),owner.user.to_string(),path,path,path],|r|r.get(0))?;
                 if overlap
                     || !(exact
-                        || fresh
-                            && matches!(src.root.as_str(), "install" | "managedAppData")
-                            && super::capture::pristine(&roots[&src.root], &src.path)?)
+                        || (src.root == "install" || fresh && src.root == "managedAppData")
+                            && super::capture::pristine(&roots[&src.root], &src.path, fresh)?)
                 {
                     return Err(invalid("Review required for local ownership"));
                 }
@@ -1294,13 +1301,14 @@ impl Library {
                 plan["head"] = Value::Null;
                 plan["history"] = json!([]);
             }
-            let status:Option<String>=self.conn.query_row("SELECT last_status FROM cloud_bindings WHERE profile=? AND generation=? AND server=? AND user=? AND group_id=?",params![profile.0,local.generation,owner.server.to_string(),user,g.group_id],|r|r.get(0)).optional()?;
+            let status:Option<String>=self.conn.query_row("SELECT last_status FROM cloud_bindings WHERE profile=? AND generation=? AND server=? AND user=? AND group_id=? AND digest=?",params![profile.0,local.generation,owner.server.to_string(),user,g.group_id,g.scope_digest],|r|r.get(0)).optional()?;
             plan["localStatus"] = json!(match g.policy_state.as_deref() {
                 Some("reviewRequired") => "Review required".to_owned(),
                 Some("unsupported") => "Unsupported".to_owned(),
                 Some("disabledByUser" | "disabledByAdministrator" | "disabledByDefault") =>
                     "Disabled".to_owned(),
                 _ if !g.enabled => "Disabled".to_owned(),
+                _ if status.as_deref() == Some("Enabled") => "Registered".to_owned(),
                 _ => status.unwrap_or_else(|| "Review required".to_owned()),
             });
             if let Some(id) = super::state::stream_id(&self.conn, &owner, &stream)? {

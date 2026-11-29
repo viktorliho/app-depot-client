@@ -1506,6 +1506,11 @@ mod tests {
                 .execute("DELETE FROM cloud_local_owners WHERE user=?", [foreign])
                 .unwrap();
             if !send {
+                lib.conn
+                    .execute("DELETE FROM cloud_fresh_generations", [])
+                    .unwrap();
+                assert!(lib.cloud_before_play(&profile, &release).unwrap().is_none());
+                fs::remove_dir(payload.join("Save")).unwrap();
                 lib.sync(&profile, &api).unwrap();
                 assert_eq!(
                     lib.conn

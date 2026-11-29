@@ -45,6 +45,8 @@ def main():
                               **({"Authorization": "Bearer " + token} if token else {}), **(headers or {})})
                 response = conn.getresponse()
                 data = response.read()
+                if response.status == 503 and route == "/health/ready":
+                    raise ConnectionError("Disposable Server is starting")
                 if response.status >= 300:
                     raise RuntimeError(f"{method} {route} returned {response.status}")
                 return json.loads(data) if data else None, response.getheader("etag")

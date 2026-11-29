@@ -152,7 +152,12 @@ fn open(_: &Path, _: &str, _: bool) -> Result<File, LibraryError> {
     Err(invalid("Unsupported cloud filesystem"))
 }
 #[cfg(any(target_os = "linux", windows))]
-pub(super) fn pristine(root: &Path, relative: &str) -> Result<bool, LibraryError> {
+pub(super) fn pristine(
+    root: &Path,
+    relative: &str,
+    allow_empty_directory: bool,
+) -> Result<bool, LibraryError> {
+    open(root, "", true)?;
     #[cfg(target_os = "linux")]
     let directory = open(root, relative, true);
     #[cfg(windows)]
@@ -173,7 +178,7 @@ pub(super) fn pristine(root: &Path, relative: &str) -> Result<bool, LibraryError
     };
     #[cfg(windows)]
     let anchored = root.join(relative);
-    let empty = std::fs::read_dir(anchored)?.next().transpose()?.is_none();
+    let empty = allow_empty_directory && std::fs::read_dir(anchored)?.next().transpose()?.is_none();
     drop(handle);
     Ok(empty)
 }

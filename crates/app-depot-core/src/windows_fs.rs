@@ -844,7 +844,7 @@ fn validate_image(file: &mut File, allow_x86: bool) -> io::Result<()> {
     Ok(())
 }
 
-fn installation_chain(to: &Path, id: &str) -> io::Result<Vec<File>> {
+pub(crate) fn installation_chain(to: &Path, id: &str) -> io::Result<Vec<File>> {
     let chain = directory_chain(to, false)?;
     let directory = chain.last().unwrap();
     let mut marker = String::new();

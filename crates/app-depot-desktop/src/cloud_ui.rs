@@ -86,7 +86,10 @@ impl Desktop {
                     let scope = scope.to_string();
                     ui.group(|ui| {
                         ui.strong(g["title"].as_str().unwrap_or(&group));
-                        ui.label(g["localStatus"].as_str().unwrap_or_default());
+                        if report["offline"] != true {
+                            ui.label(if g["enabled"] == true { "Server policy enabled" } else { "Server policy disabled" });
+                        }
+                        ui.label(format!("This device · {}", g["localStatus"].as_str().unwrap_or_default()));
                         if g["pending"] == true {
                             ui.label("Upload pending");
                         }
@@ -127,7 +130,7 @@ impl Desktop {
                             );
                             offer(
                                 ui,
-                                "Import local saves into this account",
+                                if g["localStatus"] == "Review required" { "Review local ownership and import" } else { "Import local saves into this account" },
                                 CloudAction::Import {
                                     group: group.clone(),
                                     scope: scope.clone(),
