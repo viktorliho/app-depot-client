@@ -1,14 +1,14 @@
 import {CloudSaves, type CloudAction, type CloudReport} from './cloud.tsx';
 import React, { useEffect, useRef, useState } from 'react';
-import { callable, definePlugin, toaster } from '@decky/api';
-import { ButtonItem, ConfirmModal, PanelSection, PanelSectionRow, showModal, Spinner, TextField, ToggleField } from '@decky/ui';
+import { callable, definePlugin, routerHook, toaster } from '@decky/api';
+import { ButtonItem, DropdownItem, Focusable, Navigation, Tabs, ConfirmModal, PanelSection, PanelSectionRow, showModal, Spinner, TextField, ToggleField } from '@decky/ui';
 import { artwork, details, pendingCleanupIssues, reconcile, steamId } from './steam.ts';
 import type { Bridge, CatalogApp, Observation, ShortcutVisibility } from './steam.ts';
 import { accountTarget } from './account.ts';
-import { describeInstalled, removalPrompt } from './installed.ts';
+import { describeInstalled, formatBytes, removalPrompt } from './installed.ts';
 
 type Profile = { username?: string; userId?:string; id: string; origin: string; name: string; authenticated: boolean; status: string; lastSync: number | null };
-type Status = { privacyPending: number; runtimes: string[]; windowsRuntime: string | null; profiles: Profile[]; library: string; usage: { writableInstallationsLogicalBytes: number }; version: string; coreVersion: string };
+type Status = { cloudStates:string[]; transfers: {state:string; progress:number; total:number}[]; privacyPending: number; runtimes: string[]; windowsRuntime: string | null; profiles: Profile[]; library: string; usage: { writableInstallationsLogicalBytes: number }; version: string; coreVersion: string };
 type Steam = Parameters<typeof reconcile>[1];
 const environment = window as unknown as {
   SteamClient?: { Apps?: Steam; System?: { OpenInSystemBrowser?(url: string): void } };
@@ -24,6 +24,7 @@ type Probe = { connected: boolean; guest: boolean; appCount: number };
 type Result<T> = { ok: true; value: T } | { ok: false; code: string };
 const request = callable<[string, ...unknown[]], Result<unknown>>('request');
 const messages: Record<string, string> = {
+  release_unavailable: 'Could not check GitHub releases. Try again later.',
   authentication_required: 'This server requires authentication to access its catalog.',
   anonymous_reading_disabled: 'This server requires authentication to access its catalog. Use an access token or ask the administrator to enable anonymous reading.',
   invalid_token: 'This server rejected the access token. Check it and try again.',
@@ -207,7 +208,49 @@ async function observeInstallations() {
   return work;
 }
 
-function AppDepot() {
+const sections = ['Overview', 'Library', 'Downloads', 'Cloud Saves', 'Servers', 'Settings', 'Updates', 'Diagnostics'] as const;
+type Section = typeof sections[number];
+type Release = {version:string; notes:string; newer:boolean};
+const checkUpdates = rpcMethod<[], Release | null>('check_updates');
+let checkedRelease: Release | null | undefined;
+const releaseListeners = new Set<(release: Release | null) => void>();
+const route = '/app-depot';
+let opener: 'overview' | 'cloud' | undefined;
+let returningToPanel = false;
+function restorePanelFocus() {
+  if (!returningToPanel || !opener) return;
+  const button = document.querySelector<HTMLElement>(`[data-app-depot-opener="${opener}"] button`);
+  if (button && button.getClientRects().length) {
+    button.focus();
+    returningToPanel = false;
+    opener = undefined;
+  }
+}
+function closeDepot() {
+  Navigation.NavigateBack();
+  if (opener) {
+    returningToPanel = true;
+    Navigation.OpenQuickAccessMenu();
+    requestAnimationFrame(restorePanelFocus);
+  }
+}
+function openDepot(section: Section = 'Overview') {
+  opener = section === 'Cloud Saves' ? 'cloud' : 'overview';
+  Navigation.Navigate(section === 'Cloud Saves' ? route + '/cloud' : route);
+  Navigation.CloseSideMenus();
+}
+
+function AppDepot({fullscreen = false, initialSection = 'Overview'}: {fullscreen?: boolean; initialSection?:Section}) {
+  const [section, setSection] = useState<Section>(initialSection);
+  const [release, setRelease] = useState(checkedRelease);
+
+  useEffect(() => {
+    if (!fullscreen && returningToPanel) {
+      const frame = requestAnimationFrame(restorePanelFocus);
+      return () => cancelAnimationFrame(frame);
+    }
+  }, [fullscreen]);
+
   const [status, setStatus] = useState<Status>();
   const [rows, setRows] = useState<LocalApp[]>([]);
   const [privateRows,setPrivateRows] = useState<(PersonalApp & {profile:string;user:string})[]>([]);
@@ -217,7 +260,7 @@ function AppDepot() {
   const [removeResult, setRemoveResult] = useState('');
   const [diagnostics, setDiagnostics] = useState({ ...background });
   const [inventoryIssue, setInventoryIssue] = useState('');
-  const [showDiagnostics, setShowDiagnostics] = useState(false);
+
   const [manualOrigin, setOrigin] = useState('');
   const [token, setToken] = useState('');
   const [useToken, setUseToken] = useState(false);
@@ -263,11 +306,13 @@ function AppDepot() {
   }
 
   useEffect(() => {
+    releaseListeners.add(setRelease);
+    setRelease(checkedRelease);
     backgroundListeners.add(setDiagnostics);
     const check = () => { void update().then(() => setInventoryIssue(''), error => { setPrivateRows([]); setRows([]); setInventoryIssue(diagnostic(error)); }); };
     check();
     const timer = setInterval(check, 30_000);
-    return () => { backgroundListeners.delete(setDiagnostics); clearInterval(timer); };
+    return () => { releaseListeners.delete(setRelease); backgroundListeners.delete(setDiagnostics); clearInterval(timer); };
   }, []);
 
   useEffect(() => {
@@ -323,8 +368,8 @@ function AppDepot() {
   }
 
   useEffect(() => {
-    if (status && status.profiles.length === 0 && !searched) void search();
-  }, [status, searched]);
+    if (fullscreen && section === 'Servers' && status && status.profiles.length === 0 && !searched) void search();
+  }, [status, searched, fullscreen, section]);
 
   function choose(candidate?: Candidate) {
     setSelected(candidate);
@@ -352,8 +397,42 @@ function AppDepot() {
     }
   }
 
-  return <>
-    <PanelSection title="Account">
+  const transfers = status?.transfers ?? [];
+  const active = transfers.filter(job => !['Paused', 'Failed'].includes(job.state));
+  const cloudStates = status?.cloudStates ?? [];
+  const cloudIssues = [...new Set(cloudStates.filter(state => !['Synced','Disabled','Enabled','Registered','Synchronizing'].includes(state)))];
+  const openCloud = () => { if (fullscreen) setSection('Cloud Saves'); else openDepot('Cloud Saves'); };
+  const issueLabels = [...new Set(cloudIssues.map(state => ['Conflict','Review required','Interrupted restore','Upload pending','Offline pending'].includes(state) ? state : 'Needs attention'))];
+  const firstProfile = status?.profiles[0];
+  const otherProfiles = (status?.profiles.length ?? 0) - 1;
+  const connectionSummary = firstProfile
+    ? [firstProfile.name, firstProfile.username ?? (firstProfile.authenticated ? 'Sign-in required' : 'Guest'),
+       firstProfile.status, otherProfiles > 0 ? '+' + otherProfiles + ' more' : ''].filter(Boolean).join(' · ')
+    : status ? 'No server connected' : 'Loading connections…';
+  const transferSummary = active.length === 1
+    ? `${active[0].state} · ${formatBytes(active[0].progress)} / ${formatBytes(active[0].total)}`
+    : `${active.length} active downloads`;
+  const summary = <>
+    <PanelSection title={fullscreen ? 'Overview' : undefined}>
+      <PanelSectionRow>{connectionSummary}</PanelSectionRow>
+      {!fullscreen && <PanelSectionRow><div data-app-depot-opener="overview"><ButtonItem onClick={() => openDepot()}>Open App Depot</ButtonItem></div></PanelSectionRow>}
+      <PanelSectionRow><ButtonItem disabled={busy || !status?.profiles.length} onClick={() => operation(async () => {
+        for (const profile of status?.profiles ?? []) await refresh(profile.id);
+        setMessage(lastOperations);
+      })}>Synchronize library</ButtonItem></PanelSectionRow>
+      <PanelSectionRow>{status ? transferSummary : 'Loading downloads…'}{transfers.some(j => j.state === 'Failed') && ' · Download failed'}</PanelSectionRow>
+      <PanelSectionRow>Cloud Saves · {status ? cloudStates.length + ' save groups' : 'Loading…'}</PanelSectionRow>
+      {cloudIssues.length > 0 && <PanelSectionRow><div data-app-depot-opener="cloud"><ButtonItem onClick={openCloud} description={issueLabels.join(' · ')}>Review Cloud Saves</ButtonItem></div></PanelSectionRow>}
+      <PanelSectionRow>{release === undefined ? 'Plugin updates not checked' : release?.newer ? 'Update available · ' + release.version : 'No newer supported release'}</PanelSectionRow>
+      {Boolean(status?.privacyPending) && <PanelSectionRow>{status?.privacyPending} private shortcut cleanup(s) pending Steam verification.</PanelSectionRow>}
+      {diagnostics.sync && <PanelSectionRow>Steam synchronization needs attention.</PanelSectionRow>}
+    </PanelSection>
+  </>;
+  const feedback = <div role="status" style={{overflowWrap:'anywhere'}}>{message || (inventoryIssue && 'Local status unavailable. See Diagnostics.')}</div>;
+  if (!fullscreen) return <div style={{overflowWrap:'anywhere'}}>{summary}{feedback}</div>;
+  const content: Record<Section, React.ReactNode> = {
+    Overview: summary,
+    Servers: <><PanelSection title="Account">
       {!target && !manual && <PanelSectionRow><ButtonItem onClick={() => choose()}>Sign in to a server</ButtonItem></PanelSectionRow>}
       {(target || manual) && <>
         {manual ? <PanelSectionRow><TextField label="Server URL" value={origin}
@@ -384,7 +463,7 @@ function AppDepot() {
           onChange={checked => { setUseToken(checked); if (!checked) setToken(''); }} /></PanelSectionRow>
         {useToken && <PanelSectionRow><TextField label="Access token" bIsPassword value={token}
           onChange={event => setToken(event.target.value)} /></PanelSectionRow>}
-        <PanelSectionRow><ButtonItem layout="below" disabled={busy || !origin || (useToken && !token)}
+        <PanelSectionRow><ButtonItem layout="below" disabled={busy || !origin || (isHttp && !allowHttp) || (useToken && !token)}
           onClick={() => operation(async () => {
             const result = await test(origin.trim(), useToken ? token : '', isHttp && allowHttp);
             setVerified(previous => ({ ...previous, [origin.trim()]: result.guest ? 'Guest verified' : 'Token verified' }));
@@ -392,7 +471,7 @@ function AppDepot() {
               ? `Guest access verified. ${result.appCount} Public Published Apps are currently accessible.`
               : 'Authenticated catalog access verified.');
           })}>Test connection</ButtonItem></PanelSectionRow>
-        <PanelSectionRow><ButtonItem layout="below" disabled={busy || !origin || (useToken && !token)}
+        <PanelSectionRow><ButtonItem layout="below" disabled={busy || !origin || (isHttp && !allowHttp) || (useToken && !token)}
           onClick={() => operation(async () => {
             const profile = await configure(origin.trim(), useToken ? token : '', isHttp && allowHttp);
             setToken('');
@@ -408,30 +487,6 @@ function AppDepot() {
         </ButtonItem>
       </PanelSectionRow>)}
       {status?.profiles.filter(p=>p.authenticated).map(p=><PanelSectionRow key={"logout"+p.id}><ButtonItem disabled={busy} onClick={()=>operation(async()=>{setPrivateRows([]);setRows([]); const result=await logout(p.id);await update();await refresh(p.id);setMessage(result.revoked?"Signed out. Device session revoked.":"Signed out locally.");})}>Sign out of {p.name}</ButtonItem></PanelSectionRow>)}
-      {message && <PanelSectionRow><div role="status" style={{ whiteSpace: 'pre-wrap' }}>{message}</div></PanelSectionRow>}
-    </PanelSection>
-    <PanelSection title="Personal library">
-      {status?.profiles.filter(profile=>profile.authenticated).map(profile=><PanelSectionRow key={profile.id}>
-        <ButtonItem disabled={busy} onClick={()=>operation(async()=>{
-          setPrivateRows([]);
-          const result=await privateLibrary(profile.id);
-          setPrivateRows(result.apps.map(app=>({...app,profile:profile.id,user:result.user})));
-        })}>Browse authorized applications · {profile.name}</ButtonItem>
-      </PanelSectionRow>)}
-      {privateRows.some(app=>app.hidden)&&<PanelSectionRow><ToggleField label="Show hidden applications" checked={showHidden} onChange={setShowHidden}/></PanelSectionRow>}
-      {privateRows.filter(app=>showHidden||!app.hidden).sort((a,b)=>Number(b.favorite)-Number(a.favorite)).map(app=><React.Fragment key={app.profile+"/"+app.user+"/"+app.id}>
-        <PanelSectionRow>{app.name}</PanelSectionRow>
-        {rows.some(r=>r.id===app.id && r.profile===app.profile)&&<CloudSaves request={action=>cloudPanel(app.profile,app.user,app.id,action)}/>}
-        {app.private&&<PanelSectionRow><ButtonItem disabled={busy} onClick={()=>operation(async()=>{
-          setPrivateRows([]);await privatePlay(app.profile,app.user,app.id);
-        })}>Play</ButtonItem></PanelSectionRow>}
-        {([[app.favorite?"Remove favorite":"Favorite",!app.favorite,app.hidden],[app.hidden?"Restore":"Hide",app.favorite,!app.hidden]] as const).map(([label,favorite,hidden])=>
-          <PanelSectionRow key={label}><ButtonItem disabled={busy} onClick={()=>operation(async()=>{
-            await preference(app.profile,app.user,app.id,favorite,hidden);
-            setPrivateRows(rows=>rows.map(v=>v.profile===app.profile && v.user===app.user && v.id===app.id?{...v,favorite,hidden}:v));
-            if (hidden !== app.hidden && !app.private) await refresh(app.profile);
-          })}>{label}</ButtonItem></PanelSectionRow>)}
-      </React.Fragment>)}
     </PanelSection>
     <PanelSection title="Server connections">
       {status?.profiles.filter(p => p.origin !== origin).map(p =>
@@ -447,6 +502,29 @@ function AppDepot() {
       </PanelSectionRow>)}
       <PanelSectionRow><ButtonItem layout="below" disabled={searching || busy} onClick={search}>Discover Servers</ButtonItem></PanelSectionRow>
       <PanelSectionRow><ButtonItem layout="below" disabled={busy} onClick={() => choose()}>Enter address manually</ButtonItem></PanelSectionRow>
+    </PanelSection>
+</>,
+    Library: <>    <PanelSection title="Personal library">
+      {status?.profiles.filter(profile=>profile.authenticated).map(profile=><PanelSectionRow key={profile.id}>
+        <ButtonItem disabled={busy} onClick={()=>operation(async()=>{
+          setPrivateRows([]);
+          const result=await privateLibrary(profile.id);
+          setPrivateRows(result.apps.map(app=>({...app,profile:profile.id,user:result.user})));
+        })}>Browse authorized applications · {profile.name}</ButtonItem>
+      </PanelSectionRow>)}
+      {privateRows.some(app=>app.hidden)&&<PanelSectionRow><ToggleField label="Show hidden applications" checked={showHidden} onChange={setShowHidden}/></PanelSectionRow>}
+      {privateRows.filter(app=>showHidden||!app.hidden).sort((a,b)=>Number(b.favorite)-Number(a.favorite)).map(app=><React.Fragment key={app.profile+"/"+app.user+"/"+app.id}>
+        <PanelSectionRow>{app.name}</PanelSectionRow>
+        {app.private&&<PanelSectionRow><ButtonItem disabled={busy} onClick={()=>operation(async()=>{
+          setPrivateRows([]);await privatePlay(app.profile,app.user,app.id);
+        })}>Play</ButtonItem></PanelSectionRow>}
+        {([[app.favorite?"Remove favorite":"Favorite",!app.favorite,app.hidden],[app.hidden?"Restore":"Hide",app.favorite,!app.hidden]] as const).map(([label,favorite,hidden])=>
+          <PanelSectionRow key={label}><ButtonItem disabled={busy} onClick={()=>operation(async()=>{
+            await preference(app.profile,app.user,app.id,favorite,hidden);
+            setPrivateRows(rows=>rows.map(v=>v.profile===app.profile && v.user===app.user && v.id===app.id?{...v,favorite,hidden}:v));
+            if (hidden !== app.hidden && !app.private) await refresh(app.profile);
+          })}>{label}</ButtonItem></PanelSectionRow>)}
+      </React.Fragment>)}
     </PanelSection>
     <PanelSection title="Installed">
       {removal && <PanelSectionRow><div role="status" style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
@@ -464,15 +542,29 @@ function AppDepot() {
       {!rows.length && !removal && <PanelSectionRow>{inventoryIssue ? 'Installed list unavailable' : 'No local installations'}</PanelSectionRow>}
       {removeResult && <PanelSectionRow><div role="status">{removeResult}</div></PanelSectionRow>}
     </PanelSection>
-    <PanelSection title="Settings & About">
-      {status && <PanelSectionRow>Default Windows runtime</PanelSectionRow>}
-      {status?.runtimes.map(path => <PanelSectionRow key={path}>
-        <ButtonItem disabled={busy || status.windowsRuntime === path} description={path}
-          onClick={() => operation(async () => { await setRuntime(path); await update(); })}>
-          {status.windowsRuntime === path ? 'Selected' : 'Select'} {path.split('/').slice(-2).join('/')}
-        </ButtonItem>
-      </PanelSectionRow>)}
+</>,
+    Downloads: <PanelSection title="Downloads and operations">
+      {transfers.map((job, index) => <PanelSectionRow key={index}>{job.state} · {formatBytes(job.progress)} / {formatBytes(job.total)}</PanelSectionRow>)}
+      {!transfers.length && <PanelSectionRow>No pending downloads</PanelSectionRow>}
+      {rows.filter(row => row.blocked).map(row => <PanelSectionRow key={row.profile + row.id}>{row.name} · Operation in progress</PanelSectionRow>)}
+    </PanelSection>,
+    'Cloud Saves': <PanelSection title="Cloud Saves">
+      {rows.map(row => {
+        const user = status?.profiles.find(p => p.id === row.profile)?.userId;
+        return user && <React.Fragment key={row.profile + user + row.id}><PanelSectionRow>{row.name}</PanelSectionRow>
+          <CloudSaves request={action => cloudPanel(row.profile,user,row.id,action)}/></React.Fragment>;
+      })}
+      {!rows.some(row => status?.profiles.some(p => p.id === row.profile && p.userId)) && <PanelSectionRow>No signed-in installations</PanelSectionRow>}
+    </PanelSection>,
+    Settings: <PanelSection title="Settings">
+      {Boolean(status?.runtimes.length) && <DropdownItem label="Default Windows runtime" selectedOption={status?.windowsRuntime}
+        strDefaultLabel="Select runtime" disabled={busy} rgOptions={status!.runtimes.map(path => {
+          const [executable, parent, distribution] = path.split('/').reverse();
+          return {data:path, label:executable === 'proton' ? parent : executable === 'wine' && distribution !== 'usr' ? 'Wine · ' + distribution : 'Wine'};
+        })} onChange={option => void operation(async () => { await setRuntime(option.data); })}/>}
       {status && !status.runtimes.length && <PanelSectionRow>No compatible runtime found</PanelSectionRow>}
+    </PanelSection>,
+    Updates: <PanelSection title="Plugin updates">
       <PanelSectionRow>{status ? `App Depot Decky ${status.version}` : 'Loading version…'}</PanelSectionRow>
       <PanelSectionRow>In Desktop Mode, run the official .desktop installer from a Decky release.</PanelSectionRow>
       <PanelSectionRow>{environment.SteamClient?.System?.OpenInSystemBrowser
@@ -481,22 +573,36 @@ function AppDepot() {
           </ButtonItem>
         : <a href={deckyReleases} target="_blank" rel="noopener noreferrer">Official GitHub Releases</a>}
       </PanelSectionRow>
-      {Boolean(status?.privacyPending) && <PanelSectionRow>{status?.privacyPending} private shortcut cleanup(s) pending Steam verification.</PanelSectionRow>}
-      {diagnostics.sync && <PanelSectionRow>Steam synchronization needs attention.</PanelSectionRow>}
-      {diagnostics.artwork && <PanelSectionRow>Artwork refresh deferred. App Depot will retry.</PanelSectionRow>}
-      <PanelSectionRow><ToggleField label="Diagnostics" checked={showDiagnostics} onChange={setShowDiagnostics} /></PanelSectionRow>
-      {showDiagnostics && <PanelSectionRow><div style={{ overflowWrap: 'anywhere' }}>
-        {status && <div>{status.library} · Runtime storage {(status.usage.writableInstallationsLogicalBytes / 1048576).toFixed(0)} MiB</div>}
+      <PanelSectionRow><ButtonItem disabled={busy} onClick={() => operation(async () => {
+        checkedRelease = await checkUpdates();
+        for (const listener of releaseListeners) listener(checkedRelease);
+      })}>Check for updates</ButtonItem></PanelSectionRow>
+      {release !== undefined && <PanelSectionRow>{release?.newer ? 'Available · ' + release.version : 'No newer supported release'}</PanelSectionRow>}
+      {release?.notes && <PanelSectionRow><div style={{whiteSpace:'pre-wrap'}}>{release.notes}</div></PanelSectionRow>}
+    </PanelSection>,
+    Diagnostics: <PanelSection title="Diagnostics">
+      <PanelSectionRow><div style={{ overflowWrap: 'anywhere' }}>
+        {status?.windowsRuntime && <div>Windows runtime · {status.windowsRuntime}</div>}
+        {status && <div>{status.library} · Runtime storage {formatBytes(status.usage.writableInstallationsLogicalBytes)}</div>}
         <div>Core {status?.coreVersion ?? 'unavailable'} · {bridgeReady() ? 'Steam bridge available' : 'Steam bridge unavailable'}</div>
         <div>Sync · {diagnostics.sync || lastOperations}</div>
         {diagnostics.artwork && <div>Artwork · {diagnostics.artwork}</div>}
         {inventoryIssue && <div>Installed list · {inventoryIssue}</div>}
-      </div></PanelSectionRow>}
+      </div></PanelSectionRow>
     </PanelSection>
-  </>;
+  };
+  return <Focusable onCancel={event => {event.stopPropagation(); closeDepot();}}
+    style={{boxSizing:'border-box', height:'100%', padding:'8vh 3vw', overflowWrap:'anywhere'}}>
+    <h2>App Depot</h2>
+    <Tabs autoFocusContents activeTab={section} onShowTab={setSection} tabs={sections.map(id => ({id, title:id,
+      content:<div style={{height:'65vh', overflowY:'auto', maxWidth:1100, margin:'0 auto'}}>{content[id]}{feedback}</div>
+    }))}/>
+  </Focusable>;
 }
 
 export default definePlugin(() => {
+  routerHook.addRoute(route, () => <AppDepot fullscreen />, {exact:true});
+  routerHook.addRoute(route + '/cloud', () => <AppDepot fullscreen initialSection="Cloud Saves" />, {exact:true});
   let stopped = false;
   let initialized = false;
   const start = async () => {
@@ -532,6 +638,6 @@ export default definePlugin(() => {
   return {
     name: 'App Depot', titleView: <div>App Depot</div>,
     content: <AppDepot />, icon: <span aria-hidden>↓</span>,
-    onDismount: () => { stopped = true; clearInterval(timer); clearInterval(issueTimer); clearTimeout(initial); },
+    onDismount: () => { routerHook.removeRoute(route); routerHook.removeRoute(route + '/cloud'); stopped = true; clearInterval(timer); clearInterval(issueTimer); clearTimeout(initial); },
   };
 });

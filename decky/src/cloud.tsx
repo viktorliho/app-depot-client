@@ -40,10 +40,10 @@ export function CloudSaves({request}:{request:(action:CloudAction)=>Promise<Clou
           <PanelSectionRow><ButtonItem disabled={busy} onClick={()=>confirm('Import local data into this account?',sources,{...target,action:'import'})}>{g.localStatus==='Review required'?'Review local ownership and import':'Import local saves'}</ButtonItem></PanelSectionRow>
           {g.head&&<PanelSectionRow><ButtonItem disabled={busy} onClick={()=>confirm('Apply current cloud revision?',sources,{...target,action:'pull'})}>Apply cloud saves</ButtonItem></PanelSectionRow>}
           {g.history.map(r=><React.Fragment key={r.id}>
-            <PanelSectionRow>{new Date(r.createdAt*1000).toLocaleString()} · {r.id.slice(0,8)}{r.conflict?' · Conflict':''}</PanelSectionRow>
+            <PanelSectionRow>{new Date(r.createdAt*1000).toLocaleString()}{r.conflict?' · Conflict':''}</PanelSectionRow>
             {g.head && r.id!==g.head.id && (r.conflict?['keepHead','useAlternative']:['restore']).map(decision=>{
               const label=({keepHead:'Use current cloud saves and remove alternative-only local entries',useAlternative:'Use alternative revision',restore:'Restore revision'})[decision];
-              return <PanelSectionRow key={decision}><ButtonItem disabled={busy} onClick={()=>confirm(label!,r.id,{...target,action:'decide',source:r.id,head:g.head!.id,decision,key:crypto.randomUUID()})}>{label}</ButtonItem></PanelSectionRow>;
+              return <PanelSectionRow key={decision}><ButtonItem disabled={busy} onClick={()=>confirm(label!,new Date(r.createdAt*1000).toLocaleString(),{...target,action:'decide',source:r.id,head:g.head!.id,decision,key:crypto.randomUUID()})}>{label}</ButtonItem></PanelSectionRow>;
             })}
           </React.Fragment>)}
         </>}
