@@ -118,7 +118,7 @@ impl Scalar<'_> {
             if self.section.is_empty()
                 || !self.section.bytes().all(simple)
                 || self.key.is_empty()
-                || self.key.starts_with('[')
+                || self.key.starts_with(['[', '.', '-'])
                 || !self.key.bytes().all(|c| simple(c) || b"[]".contains(&c))
             {
                 return Err("Unsafe INI identifier for insertion");
@@ -220,6 +220,10 @@ mod tests {
                 .patch(b"[Slots]\n+Slot[0]=old", Some(b"new"))
                 .is_err()
         );
+        for key in [".Ordered", "-Removed"] {
+            let scalar = Scalar { key, ..slot() };
+            assert!(scalar.patch(b"[Slots]\n", Some(b"new")).is_err());
+        }
         assert!(
             slot()
                 .patch(b"[Other]\nOther=continued\\", Some(b"new"))
