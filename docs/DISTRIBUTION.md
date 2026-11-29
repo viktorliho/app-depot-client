@@ -14,6 +14,8 @@ Linux builds require clang, llvm-dlltool and lld-link to compile the embedded Wi
 
 `scripts/build-appimage.sh` pins appimagetool 1.9.1 and its Type 2 runtime by SHA-256 and refuses mismatched downloads. The AppDir has `AppRun`, the desktop executable, update helper, `.desktop`, AppStream metadata and PNG icon sizes. It embeds `gh-releases-zsync|viktorliho|app-depot-client|latest|AppDepot-*-x86_64.AppImage.zsync` and publishes the corresponding `.zsync` asset for external AppImage-aware tools. The built-in updater uses full downloads; delta updates are not required for correctness.
 
+Desktop v0.5.0 opens local schema 10 for Cloud Saves. Older clients cannot open a migrated library. See [local library compatibility](LOCAL_LIBRARY.md#cloud-save-state).
+
 ## Built-in updater
 
 Only an official AppImage running from a user-owned regular file in a user-owned directory can update in place. Development, extracted AppDir and package-managed builds may check official releases but offer only the release link. The checker runs at startup and at most every six hours while the app is open, independently of App Depot Server profiles. It accepts only a newer stable numeric version, the exact `x86_64` asset name and URL, GitHub's SHA-256 asset digest and a matching published checksum file. Requests use HTTPS, explicitly follow only approved GitHub release-asset redirects, and enforce response media types, sizes and timeouts. The trust root is the official GitHub repository and TLS; this protects against transport corruption and untrusted mirrors, but compromise of that GitHub release authority is outside this initial model. No private signing key is embedded or claimed.
