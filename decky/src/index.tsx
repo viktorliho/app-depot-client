@@ -565,8 +565,8 @@ function AppDepot({fullscreen = false, initialSection = 'Overview'}: {fullscreen
       {status && !status.runtimes.length && <PanelSectionRow>No compatible runtime found</PanelSectionRow>}
     </PanelSection>,
     Updates: <PanelSection title="Plugin updates">
-      <PanelSectionRow>{status ? `App Depot Decky ${status.version}` : 'Loading version…'}</PanelSectionRow>
-      <PanelSectionRow>In Desktop Mode, run the official .desktop installer from a Decky release.</PanelSectionRow>
+      <PanelSectionRow>{status ? `Installed · ${status.version}` : 'Loading version…'}</PanelSectionRow>
+      <PanelSectionRow>Installation requires Desktop Mode. Open the Decky release and run AppDepot-Decky-Installer.desktop.</PanelSectionRow>
       <PanelSectionRow>{environment.SteamClient?.System?.OpenInSystemBrowser
         ? <ButtonItem onClick={() => environment.SteamClient?.System?.OpenInSystemBrowser?.(deckyReleases)}>
             Official GitHub Releases
@@ -577,7 +577,8 @@ function AppDepot({fullscreen = false, initialSection = 'Overview'}: {fullscreen
         checkedRelease = await checkUpdates();
         for (const listener of releaseListeners) listener(checkedRelease);
       })}>Check for updates</ButtonItem></PanelSectionRow>
-      {release !== undefined && <PanelSectionRow>{release?.newer ? 'Available · ' + release.version : 'No newer supported release'}</PanelSectionRow>}
+      {release && <PanelSectionRow>Latest release · {release.version}{release.newer && ' · Update available'}</PanelSectionRow>}
+      {release === null && <PanelSectionRow>No supported Decky release found</PanelSectionRow>}
       {release?.notes && <PanelSectionRow><div style={{whiteSpace:'pre-wrap'}}>{release.notes}</div></PanelSectionRow>}
     </PanelSection>,
     Diagnostics: <PanelSection title="Diagnostics">

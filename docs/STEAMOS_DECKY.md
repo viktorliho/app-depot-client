@@ -131,6 +131,8 @@ The connection and TLS setup timeout is 20 seconds, and socket reads allow 30 se
 
 ## Manual installation and updates
 
+In Gaming Mode, open **App Depot → Updates → Check for updates** to see the installed version, the latest supported Decky version and its release notes. Switch to Desktop Mode to install an update. Installation from Gaming Mode is deferred beyond v0.5.0.
+
 1. Open the official Client GitHub Releases page and choose the newest App Depot **Decky** release. The default Desktop release channel is separate. Download its `AppDepot-Decky-Installer.desktop` asset. [Official releases](https://github.com/viktorliho/app-depot-client/releases)
 2. In SteamOS Desktop Mode, permit execution and launch the installer. It verifies the versioned installer script and ZIP, then replaces the App Depot plugin and restarts Decky.
 3. Return to Gaming Mode and open **Decky → App Depot → Open App Depot → Updates** to confirm the installed Decky version. The panel links to the release page. Diagnostic details list the Rust core version separately.
