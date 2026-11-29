@@ -41,12 +41,12 @@ impl Scalar<'_> {
         Ok(())
     }
 
-    fn locate(&self, bytes: &[u8]) -> Result<Option<Location>, &'static str> {
+    fn locate(&self, bytes: &[u8]) -> Result<(Option<Location>, Option<usize>), &'static str> {
         let text = std::str::from_utf8(bytes).map_err(|_| "INI must be UTF-8")?;
         let content = text.strip_prefix('\u{feff}').unwrap_or(text);
         let mut offset = text.len() - content.len();
         let mut selected = false;
-        let mut seen_section = false;
+        let mut section_end = None;
         let mut found = None;
         for line in content.split_inclusive('\n') {
             let body = line
@@ -64,16 +64,25 @@ impl Scalar<'_> {
                     .filter(|s| !s.is_empty() && !s.contains(['[', ']']))
                     .ok_or("Ambiguous INI section")?;
                 selected = self.case.matches(name, self.section);
-                if selected && seen_section {
+                if selected && section_end.is_some() {
                     return Err("Repeated selected INI section");
                 }
-                seen_section |= selected;
+                if selected {
+                    section_end = Some(offset + line.len());
+                }
             } else if selected && !trimmed.is_empty() && !trimmed.starts_with([';', '#']) {
                 let (name, value) = body
                     .split_once('=')
                     .ok_or("Unsupported INI property or continuation")?;
                 if body.ends_with('\\') {
                     return Err("Unsupported INI continuation");
+                }
+                if name
+                    .trim()
+                    .strip_prefix(['+', '-', '.', '!', '@'])
+                    .is_some_and(|name| self.case.matches(name, self.key))
+                {
+                    return Err("Ordered INI properties are unsupported");
                 }
                 if self.case.matches(name.trim(), self.key) {
                     if found.is_some() {
@@ -88,21 +97,63 @@ impl Scalar<'_> {
             }
             offset += line.len();
         }
-        Ok(found)
+        Ok((found, section_end))
     }
 
     pub fn read<'a>(&self, bytes: &'a [u8]) -> Result<Option<&'a [u8]>, &'static str> {
-        Ok(self.locate(bytes)?.map(|loc| &bytes[loc.value]))
+        Ok(self.locate(bytes)?.0.map(|loc| &bytes[loc.value]))
     }
 
-    /// None is an explicit tombstone. An absent property cannot be synthesized.
+    /// Insert only an explicitly supplied cloud scalar into an initialized INI.
+    /// Missing local files still require initialization by the application.
     pub fn patch(&self, bytes: &[u8], replacement: Option<&[u8]>) -> Result<Vec<u8>, &'static str> {
-        let Some(loc) = self.locate(bytes)? else {
-            return if replacement.is_none() {
-                Ok(bytes.to_vec())
-            } else {
-                Err("Initialize the missing INI property in the application")
+        let (location, section_end) = self.locate(bytes)?;
+        let Some(loc) = location else {
+            let Some(value) = replacement else {
+                return Ok(bytes.to_vec());
             };
+            let value = std::str::from_utf8(value).map_err(|_| "INI scalar must be UTF-8")?;
+            self.validate_value(value)?;
+            let simple = |ch: u8| ch.is_ascii_alphanumeric() || b"._-".contains(&ch);
+            if self.section.is_empty()
+                || !self.section.bytes().all(simple)
+                || self.key.is_empty()
+                || self.key.starts_with('[')
+                || !self.key.bytes().all(|c| simple(c) || b"[]".contains(&c))
+            {
+                return Err("Unsafe INI identifier for insertion");
+            }
+            let at = section_end.unwrap_or(bytes.len());
+            let prefix = &bytes[..at];
+            let bom = b"\xef\xbb\xbf";
+            let before = prefix.strip_prefix(bom).unwrap_or(prefix);
+            if before.trim_ascii_end().ends_with(b"\\") {
+                return Err("Unsupported INI continuation at insertion point");
+            }
+            let newline = if prefix
+                .iter()
+                .rposition(|b| *b == b'\n')
+                .or_else(|| bytes.iter().position(|b| *b == b'\n'))
+                .is_some_and(|n| n > 0 && bytes[n - 1] == b'\r')
+            {
+                "\r\n"
+            } else {
+                "\n"
+            };
+            let mut insert = String::new();
+            if !before.is_empty() && !before.ends_with(b"\n") {
+                insert.push_str(newline);
+            }
+            if section_end.is_none() {
+                insert.push_str(&format!("[{}]{newline}", self.section));
+            }
+            insert.push_str(&format!("{}={value}", self.key));
+            if at < bytes.len() || bytes.ends_with(b"\n") {
+                insert.push_str(newline);
+            }
+            let mut output = bytes.to_vec();
+            output.splice(at..at, insert.bytes());
+            return Ok(output);
         };
         let mut output = bytes.to_vec();
         match replacement {
@@ -147,7 +198,33 @@ mod tests {
             b"\xef\xbb\xbf; keep\r\n[sLoTs]\r\nOther=local\n# tail"
         );
         assert_eq!(slot().read(&deleted).unwrap(), None);
-        assert!(slot().patch(&deleted, Some(b"")).is_err());
+        assert_eq!(
+            slot()
+                .read(&slot().patch(&deleted, Some(b"")).unwrap())
+                .unwrap(),
+            Some(b"".as_slice())
+        );
+    }
+
+    #[test]
+    fn missing_section_uses_received_value_and_preserves_other_bytes() {
+        let ini = b"\xef\xbb\xbf[Graphics]\r\nValue=1\r\n; keep";
+        let changed = slot().patch(ini, Some(b"progress")).unwrap();
+        assert_eq!(
+            changed,
+            [ini.as_slice(), b"\r\n[Slots]\r\nSlot[0]=progress"].concat()
+        );
+        assert_eq!(slot().read(&changed).unwrap(), Some(b"progress".as_slice()));
+        assert!(
+            slot()
+                .patch(b"[Slots]\n+Slot[0]=old", Some(b"new"))
+                .is_err()
+        );
+        assert!(
+            slot()
+                .patch(b"[Other]\nOther=continued\\", Some(b"new"))
+                .is_err()
+        );
     }
 
     #[test]
