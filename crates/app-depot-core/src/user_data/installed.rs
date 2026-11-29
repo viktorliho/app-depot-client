@@ -1074,6 +1074,36 @@ pub enum CloudAction {
     },
 }
 impl Library {
+    /// Local, account-scoped status for the handheld overview. Never contacts the server.
+    pub fn cached_cloud_status(
+        &self,
+        profile: &ServerProfileId,
+    ) -> Result<Vec<String>, LibraryError> {
+        let mut query = self.conn.prepare(
+            "SELECT CASE
+               WHEN j.alternative IS NOT NULL THEN 'Conflict'
+               WHEN a.stream IS NOT NULL THEN 'Interrupted restore'
+               WHEN j.stream IS NOT NULL THEN 'Upload pending'
+               WHEN lower(b.last_status) LIKE '%review%' OR json_extract(b.plan,'$.policyState')='reviewRequired' THEN 'Review required'
+               WHEN b.last_status LIKE 'Error%' THEN 'Error'
+               ELSE b.last_status END
+             FROM cloud_bindings b
+             JOIN release_installations i ON i.active_generation=b.generation AND i.profile_id=b.profile
+             JOIN catalog_identity ci ON ci.profile_id=b.profile AND ci.server_id=b.server AND ci.principal=b.user
+             JOIN account_catalog c ON c.profile_id=b.profile AND c.server_id=b.server AND c.principal=b.user
+                                   AND c.kind='apps' AND c.id=i.app_id
+             LEFT JOIN cloud_streams s ON s.server=b.server AND s.user=b.user AND s.app=i.app_id
+                                       AND s.group_id=b.group_id AND s.format=json_extract(b.plan,'$.binding.formatId')
+             LEFT JOIN cloud_job_generations g ON g.stream=s.id AND g.generation=b.generation
+             LEFT JOIN cloud_jobs j ON j.stream=g.stream
+             LEFT JOIN cloud_apply a ON a.stream=s.id AND a.generation=b.generation
+             WHERE b.profile=?",
+        )?;
+        Ok(query
+            .query_map([&profile.0], |row| row.get(0))?
+            .collect::<Result<Vec<_>, _>>()?)
+    }
+
     pub fn device_cloud_panel(
         &mut self,
         profile: &ServerProfileId,

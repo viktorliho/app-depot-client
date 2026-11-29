@@ -1626,6 +1626,50 @@ mod tests {
         }
     }
 
+    #[test]
+    fn cached_cloud_summary_requires_current_account_catalog_and_generation() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut lib = Library::open(paths(&temp)).unwrap();
+        let profile = lib
+            .add_profile("Cloud", "https://example.invalid", false)
+            .unwrap()
+            .id;
+        let db = &lib.conn;
+        db.execute(
+            "INSERT OR REPLACE INTO catalog_identity VALUES(?,'s','alice',1)",
+            [&profile.0],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO account_catalog VALUES(?,'s','alice','apps','app','',0,'{}',0)",
+            [&profile.0],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO release_installations VALUES('install',?,'app','release','active')",
+            [&profile.0],
+        )
+        .unwrap();
+        for generation in ["active", "retired"] {
+            db.execute(
+                "INSERT INTO cloud_bindings VALUES(?,?,'s','alice','saves','digest',?,'Enabled')",
+                params![profile.0, generation, r#"{"binding":{"formatId":"slots"}}"#],
+            )
+            .unwrap();
+        }
+        assert_eq!(lib.cached_cloud_status(&profile).unwrap(), ["Enabled"]);
+        db.execute_batch("INSERT INTO cloud_streams(id,server,user,app,group_id,format) VALUES(1,'s','alice','app','saves','slots');
+                          INSERT INTO cloud_jobs(stream,request_key,request,alternative) VALUES(1,'key','{}','other');
+                          INSERT INTO cloud_job_generations VALUES(1,'active');").unwrap();
+        assert_eq!(lib.cached_cloud_status(&profile).unwrap(), ["Conflict"]);
+        db.execute(
+            "UPDATE catalog_identity SET principal='bob' WHERE profile_id=?",
+            [&profile.0],
+        )
+        .unwrap();
+        assert!(lib.cached_cloud_status(&profile).unwrap().is_empty());
+    }
+
     #[cfg(windows)]
     #[test]
     fn rejects_windows_junction_in_library_path() {

@@ -386,7 +386,21 @@ pub(super) fn run_decky(options: &Options) -> Result<(), CliError> {
                     }
                 }
             }
+            let mut cloud_states = Vec::new();
+            let mut transfers = Vec::new();
+            for profile in library.profiles(false)? {
+                if profile.account_id.is_some() {
+                    cloud_states.extend(library.cached_cloud_status(&profile.id)?);
+                }
+                for job in library.visible_jobs(&profile.id)? {
+                    if !matches!(job.state.as_str(), "Completed" | "Cancelled") {
+                        transfers.push(json!({"state":job.state,"progress":job.progress,"total":job.expected_size}));
+                    }
+                }
+            }
             print_json(&json!({
+                "cloudStates": cloud_states,
+                "transfers": transfers,
                 "profiles": library.profiles(false)?.iter().map(public_profile).collect::<Vec<_>>(),
                 "library": selected_library_paths(options)?.content,
                 "usage": library.storage_usage()?,
