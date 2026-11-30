@@ -37,7 +37,7 @@ fn usage() -> &'static str {
     "usage: app-depot [--server URL | --profile ID] [--json] [--allow-insecure-http] <command> [id]\n\
      read: capabilities | apps | app ID | releases APP_ID [PLATFORM] | release ID | artifacts RELEASE_ID | declarations RELEASE_ID\n\
      plans: --profile ID plan manifest RELEASE | list | inspect ID | resolve RELEASE PLATFORM REVISION|current SELECTIONS_JSON\n\
-     install (Linux/Windows): --profile ID install PLAN_ID | install status RELEASE_ID | install verify RELEASE_ID | install uninstall RELEASE_ID --confirm | install requirements PLAN_ID | install progress GENERATION_ID | install confirm|retry GENERATION_ID FINGERPRINT SELECTED_IDS_JSON --confirm | install process GENERATION_ID CONSENT_ID --confirm\n\
+     install (Linux/Windows): --profile ID install PLAN_ID | install enqueue PLAN_ID | install run-queue | install queue | install queue pause|resume|cancel|retry|move-top REQUEST_ID | install status RELEASE_ID | install verify RELEASE_ID | install uninstall RELEASE_ID --confirm | install requirements PLAN_ID | install progress GENERATION_ID | install confirm|retry GENERATION_ID FINGERPRINT SELECTED_IDS_JSON --confirm | install process GENERATION_ID CONSENT_ID --confirm\n\
      local: profile add NAME URL | profile list [--all] | profile rename ID NAME | profile move ID URL | profile remove ID --confirm\n\
      account: account server-id | account whoami SERVER_UUID | account preferences SERVER_UUID USER_UUID | account prefer SERVER_UUID USER_UUID APP_UUID FAVORITE_BOOL HIDDEN_BOOL\n\
      device session: --profile ID account pair | password-login (JSON username and password on stdin) | logout\n\
@@ -680,9 +680,6 @@ fn run_download(options: &Options) -> Result<(), CliError> {
                 }
                 library.retry_job(&args[2])?
             };
-            if matches!(args[1].as_str(), "start" | "enqueue") && job.state == "Queued" {
-                library.move_job_to_top(&job.id)?;
-            }
             if args[1] == "enqueue" {
                 return print_job(&job, options.json);
             }
@@ -857,7 +854,6 @@ fn first_play_in_library(
             .into());
         }
         if job.state == "Queued" {
-            library.move_job_to_top(&job.id)?;
             progress("Downloading application files");
             if is_tree {
                 library.run_tree_job(&client, &job.id, None)?;
@@ -1297,13 +1293,158 @@ fn run_plan(options: &Options) -> Result<(), CliError> {
 }
 
 #[cfg(any(target_os = "linux", windows))]
+fn drive_install_queue(
+    lib: &mut Library,
+    profile: &ServerProfileId,
+    api: &ApiClient,
+    target: i64,
+    check: &mut dyn FnMut() -> bool,
+    progress: &mut dyn FnMut(&str),
+) -> Result<(), CliError> {
+    progress("Waiting in installation queue");
+    loop {
+        let Some(job) = lib
+            .install_requests(profile)?
+            .into_iter()
+            .find(|j| j.id == target)
+        else {
+            return if lib.install_completed(profile, target)? {
+                Ok(())
+            } else {
+                Err(
+                    LibraryError::Invalid("Installation cancelled or account changed".into())
+                        .into(),
+                )
+            };
+        };
+        if let Some(error) = job.error {
+            return Err(LibraryError::Invalid(error).into());
+        }
+        if job.state == "Paused" || !check() {
+            return Err(LibraryError::Invalid("Installation suspended".into()).into());
+        }
+        if !work_queue_once(lib, Some((profile, Ok(api))), Some(target), check, progress)? {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", windows))]
+fn work_queue_once(
+    lib: &mut Library,
+    session: Option<(&ServerProfileId, Result<&ApiClient, &str>)>,
+    target: Option<i64>,
+    check: &mut dyn FnMut() -> bool,
+    progress: &mut dyn FnMut(&str),
+) -> Result<bool, CliError> {
+    let client_for = |lib: &Library, id: &ServerProfileId| -> Result<ApiClient, CliError> {
+        if let Some((_, api)) = session.filter(|(p, _)| *p == id) {
+            return api
+                .cloned()
+                .map_err(|e| LibraryError::Invalid(e.into()).into());
+        }
+        let p = lib.profile(id)?;
+        let token = p
+            .credential_ref
+            .as_deref()
+            .map(|r| NativeSecrets.get(r))
+            .transpose()?;
+        Ok(p.connect(token, p.origin.starts_with("http://"))?)
+    };
+    if let Some(claim) = lib.claim_install()? {
+        let own = target == Some(claim.request.id);
+        let result = client_for(lib, &claim.request.profile)
+            .map_err(|e| e.to_string())
+            .and_then(|api| {
+                if own {
+                    lib.execute_install(&claim, &api, check, progress)
+                } else {
+                    lib.execute_install(&claim, &api, &mut || true, progress)
+                }
+            });
+        lib.finish_install(claim, result.as_ref().err().map(String::as_str))?;
+        if own {
+            result.map_err(LibraryError::Invalid)?;
+        }
+        return Ok(true);
+    }
+    if let Some(job) = lib.next_queued_job()? {
+        let result = (|| -> Result<(), CliError> {
+            let api = client_for(lib, &job.profile_id)?;
+            if job.artifact_id.starts_with("adtree:") {
+                lib.run_tree_job(&api, &job.id, None)?;
+            } else {
+                lib.run_file_job(&api, &job.id, None)?;
+            }
+            Ok(())
+        })();
+        if let Err(e) = result {
+            if e.to_string()
+                .contains("another application download holds the library slot")
+            {
+                return Ok(false);
+            }
+            lib.fail_queued_job(&job.id, &e.to_string())?;
+        }
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+#[cfg(any(target_os = "linux", windows))]
+fn drain_install_queue(
+    lib: &mut Library,
+    session: Option<(&ServerProfileId, Result<&ApiClient, &str>)>,
+) -> Result<(), CliError> {
+    while lib.pending_queue_work()? {
+        if !work_queue_once(lib, session, None, &mut || true, &mut |_| {})? {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", windows))]
 fn run_install(options: &Options) -> Result<(), CliError> {
     let profile_id = options
         .profile
         .as_ref()
         .ok_or_else(|| ApiError::Config("install requires --profile ID".into()))?;
+    if options.positional.get(1).is_some_and(|s| s == "run-queue") {
+        let mut library = Library::open(selected_library_paths(options)?)?;
+        let profile = library.profile(profile_id)?;
+        let session = selected_token(&profile)
+            .and_then(|token| Ok(profile.connect(token, options.allow_insecure_http)?))
+            .map_err(|e| e.to_string());
+        return drain_install_queue(
+            &mut library,
+            Some((profile_id, session.as_ref().map_err(String::as_str))),
+        );
+    }
     let mut library = open_library(options)?;
     let profile = library.profile(profile_id)?;
+    if let [_, action] = options.positional.as_slice()
+        && action == "queue"
+    {
+        return Ok(print_json(&library.install_requests(profile_id)?)?);
+    }
+    if let [_, action, verb, id] = options.positional.as_slice()
+        && action == "queue"
+    {
+        let id = id
+            .parse()
+            .map_err(|_| ApiError::Config("Invalid installation request number".into()))?;
+        let op = match verb.as_str() {
+            "pause" => "Pause",
+            "resume" => "Resume",
+            "cancel" => "Cancel",
+            "retry" => "Retry",
+            "move-top" => "Move to front",
+            _ => return Err(ApiError::Config("Unknown queue operation".into()).into()),
+        };
+        library.change_install_request(profile_id, id, op)?;
+        return Ok(());
+    }
     match options.positional.as_slice() {
         [_, action, release] if matches!(action.as_str(), "status" | "verify" | "uninstall") => {
             library.require_catalog_entry(profile_id, "releases", release)?
@@ -1367,13 +1508,53 @@ fn run_install(options: &Options) -> Result<(), CliError> {
             library.uninstall_release_installation(profile_id, release)?;
             println!("Installation removed; verified downloads retained");
         }
-        [_, plan_id] => {
-            let client = if profile.archived {
-                None
-            } else {
-                Some(profile.connect(selected_token(&profile)?, options.allow_insecure_http)?)
+        [_, plan_id] | [_, _, plan_id]
+            if options.positional.len() == 2 || options.positional[1] == "enqueue" =>
+        {
+            let saved = library.prerequisite_requirements(profile_id, plan_id)?;
+            let release = saved.plan["releaseId"]
+                .as_str()
+                .ok_or_else(|| LibraryError::Invalid("Missing plan release".into()))?
+                .to_owned();
+            let review = app_depot_core::install_queue::InstallReview {
+                plan: plan_id.clone(),
+                release: release.clone(),
+                fingerprint: saved.fingerprint,
+                selected: vec![],
+                generation: None,
+                retry: false,
+                runtime: None,
+                remember_release: false,
+                prepare_only: true,
             };
-            print_json(&library.install_saved_plan(profile_id, plan_id, client.as_ref())?)?;
+            let id = library.enqueue_install(profile_id, &review)?;
+            if options.positional.len() == 3 {
+                use std::process::{Command, Stdio};
+                let mut worker = Command::new(std::env::current_exe().map_err(LibraryError::Io)?);
+                worker
+                    .arg("--library-data")
+                    .arg(&library.paths.metadata)
+                    .arg("--library-content")
+                    .arg(&library.paths.content)
+                    .arg("--profile")
+                    .arg(&profile_id.0);
+                if options.allow_insecure_http {
+                    worker.arg("--allow-insecure-http");
+                }
+                worker
+                    .args(["install", "run-queue"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .map_err(LibraryError::Io)?;
+                return Ok(print_json(&id)?);
+            }
+            let api = profile.connect(selected_token(&profile)?, options.allow_insecure_http)?;
+            drive_install_queue(&mut library, profile_id, &api, id, &mut || true, &mut |s| {
+                eprintln!("{s}")
+            })?;
+            print_json(&library.release_installation(profile_id, &release)?)?;
         }
         _ => return Err(ApiError::Config(usage().into()).into()),
     }

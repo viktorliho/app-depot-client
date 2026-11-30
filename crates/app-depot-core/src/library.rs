@@ -190,6 +190,7 @@ pub struct Library {
     pub(crate) conn: Connection,
     pub paths: LibraryPaths,
     pub id: String,
+    pub(crate) running_install: Option<i64>,
     pub(crate) transfer_observer: Option<crate::transfer::SessionObserver>,
     _access_lock: fs::File,
 }
@@ -512,6 +513,9 @@ impl Library {
         if version < 10 {
             conn.execute_batch(crate::user_data::state::MIGRATE_V10)?;
         }
+        conn.execute_batch(crate::install_queue::SCHEMA)?;
+        conn.execute_batch("CREATE TABLE IF NOT EXISTS catalog_refreshes(profile_id TEXT NOT NULL, server_id TEXT NOT NULL,principal TEXT NOT NULL,at INTEGER NOT NULL, PRIMARY KEY(profile_id,server_id,principal));
+        CREATE TABLE IF NOT EXISTS catalog_view_bindings(profile_id TEXT PRIMARY KEY,epoch INTEGER NOT NULL,credential_ref TEXT NOT NULL,digest BLOB NOT NULL);")?;
         conn.execute_batch("CREATE TABLE IF NOT EXISTS cloud_fresh_generations(generation TEXT PRIMARY KEY REFERENCES installation_generations(id) ON DELETE CASCADE, profile TEXT NOT NULL,server TEXT NOT NULL,user TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS cloud_initial(generation TEXT NOT NULL,server TEXT NOT NULL,user TEXT NOT NULL,group_id TEXT NOT NULL, PRIMARY KEY(generation,server,user,group_id));
         CREATE TABLE IF NOT EXISTS cloud_job_generations(stream INTEGER PRIMARY KEY REFERENCES cloud_jobs(stream) ON DELETE CASCADE,generation TEXT NOT NULL);")?;
@@ -572,6 +576,7 @@ impl Library {
             paths,
             id,
             transfer_observer: None,
+            running_install: None,
             _access_lock: access,
         };
         library.recover_removals()?;
@@ -779,6 +784,50 @@ impl Library {
         Ok(())
     }
 
+    pub fn catalog_refresh_time(&self, id: &ServerProfileId) -> Result<Option<i64>, LibraryError> {
+        Ok(self.conn.query_row("SELECT at FROM catalog_refreshes JOIN catalog_identity USING(profile_id,server_id,principal) WHERE profile_id=?", [&id.0],|r|r.get(0)).optional()?)
+    }
+    /// Render an offline view only for the credential last verified in this epoch.
+    /// Network operations continue to verify their own authority.
+    pub fn restore_catalog_view(
+        &mut self,
+        p: &Profile,
+        token: Option<String>,
+        native: bool,
+    ) -> Result<(), LibraryError> {
+        use sha2::{Digest, Sha256};
+        if !native || p.credential_ref.is_none() || token.is_none() {
+            return self.restore_account(p, token, false);
+        }
+        let mut hash = Sha256::new();
+        hash.update(self.id.as_bytes());
+        hash.update(p.id.0.as_bytes());
+        hash.update(token.as_deref().unwrap().as_bytes());
+        let digest = hash.finalize().to_vec();
+        let previous:Option<Vec<u8>>=self.conn.query_row("SELECT digest FROM catalog_view_bindings b JOIN catalog_identity i USING(profile_id,epoch) WHERE b.profile_id=? AND b.credential_ref=? AND i.principal=?",params![p.id.0,p.credential_ref,p.account_id],|r|r.get(0)).optional()?;
+        if previous.as_ref() == Some(&digest) {
+            return Ok(());
+        }
+        // The first visit after an upgrade retains the existing offline recovery
+        // rule. Only a successful online owner check establishes a new binding.
+        let verified = p
+            .connect(token, p.origin.starts_with("http://"))
+            .map_err(LibraryError::Api)
+            .and_then(|api| self.require_authenticated_owner(&p.id, &api));
+        match verified {
+            Ok(()) => {
+                self.conn.execute("INSERT OR REPLACE INTO catalog_view_bindings SELECT profile_id,epoch,?,? FROM catalog_identity WHERE profile_id=? AND epoch=? AND principal=?",params![p.credential_ref,digest,p.id.0,p.epoch,p.account_id])?;
+                Ok(())
+            }
+            Err(LibraryError::Api(crate::api::ApiError::Transport(_))) if previous.is_none() => {
+                Ok(())
+            }
+            Err(error) => {
+                self.lock_matching_account(&p.id, p.epoch)?;
+                Err(error)
+            }
+        }
+    }
     /// Revalidate a restored account before exposing its personal view. Transient
     /// outages may use an already-bound native credential for offline browsing.
     pub fn restore_account(
@@ -1259,7 +1308,12 @@ impl Library {
                 return Err(error);
             }
         };
-        if profile.account_id.is_some() && fetched.owner.1 != profile.account_id {
+        if profile
+            .server_id()?
+            .is_some_and(|id| fetched.owner.0.as_deref() != Some(&id.to_string()))
+            || (profile.account_id.is_some() && fetched.owner.1 != profile.account_id)
+        {
+            self.lock_matching_account(id, epoch)?;
             return Err(invalid(
                 "account differs from the connected profile; sign in explicitly to switch",
             ));
@@ -1284,6 +1338,10 @@ impl Library {
                 )?;
             }
             let principal = user.as_deref().unwrap_or("guest");
+            tx.execute(
+                "INSERT OR REPLACE INTO catalog_refreshes VALUES(?,?,?,?)",
+                params![id.0, server, principal, time],
+            )?;
             tx.execute("INSERT INTO catalog_identity(profile_id,server_id,principal,epoch) VALUES(?1,?2,?3,1) ON CONFLICT(profile_id) DO UPDATE SET server_id=excluded.server_id,principal=excluded.principal,epoch=CASE WHEN catalog_identity.principal IS excluded.principal AND catalog_identity.server_id IS excluded.server_id THEN epoch ELSE epoch+1 END",params![id.0,server,principal])?;
             tx.execute(
                 "DELETE FROM account_catalog WHERE profile_id=?1 AND server_id=?2 AND principal=?3",

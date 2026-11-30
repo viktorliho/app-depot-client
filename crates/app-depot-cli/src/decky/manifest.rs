@@ -216,70 +216,29 @@ pub(super) fn first_play(
     session.choose(&format!("Install {name}"), &review, vec![action.into()])?;
     session.check()?;
     session.activity.lock().unwrap().release = Some(release.id.clone());
-    if index != 0 {
-        lib.prefer_install_plan(profile, &saved.id)?;
-    }
-    let mut runtime = selected
-        .map(|p| lib.bind_application_runtime(profile, &saved.id, &p))
-        .transpose()?;
-    let mut progress = |phase: &str| session.phase(phase);
     let retry = pending.is_some();
-    let generation = if let Some(g) = pending.filter(|g| g.state == "PrerequisitesPending") {
-        Some(g)
-    } else {
-        lib.install_saved_plan_with_progress(profile, &saved.id, Some(&api), &mut progress)?
-            .generations
-            .into_iter()
-            .rev()
-            .find(|g| g.plan_id == saved.id && g.state == "PrerequisitesPending")
+    let review = app_depot_core::install_queue::InstallReview {
+        plan: saved.id,
+        release: release.id.clone(),
+        fingerprint: saved.fingerprint,
+        selected: consent,
+        generation: pending
+            .filter(|g| g.state == "PrerequisitesPending")
+            .map(|g| g.id),
+        retry,
+        runtime: selected,
+        remember_release: index != 0,
+        prepare_only: false,
     };
-    if let Some(g) = generation {
-        session.check()?;
-        let round =
-            lib.confirm_prerequisites(profile, &g.id, &saved.fingerprint, &consent, retry)?;
-        use app_depot_core::prerequisite::{
-            PrerequisiteExecutor, PrerequisiteOutcome, PrerequisiteRequest,
-        };
-        struct Cancellable<'a> {
-            runtime: Option<&'a mut compatibility::ApplicationRuntime>,
-            session: &'a Session,
-        }
-        impl PrerequisiteExecutor for Cancellable<'_> {
-            fn execute(&mut self, request: &PrerequisiteRequest<'_>) -> PrerequisiteOutcome {
-                if self.session.check().is_err() {
-                    PrerequisiteOutcome::Cancelled
-                } else {
-                    self.runtime.as_mut().map_or_else(
-                        || {
-                            PrerequisiteOutcome::Failed(
-                                "Native Linux prerequisite execution is unavailable".into(),
-                            )
-                        },
-                        |runtime| runtime.execute(request),
-                    )
-                }
-            }
-        }
-        let result = lib.process_prerequisites_with_progress(
-            profile,
-            &g.id,
-            &round,
-            Some(&api),
-            &mut Cancellable {
-                runtime: runtime.as_mut(),
-                session,
-            },
-            &mut progress,
-        )?;
-        if let Some(error) = result
-            .generations
-            .iter()
-            .find(|value| value.id == g.id)
-            .and_then(|g| g.last_error.as_deref())
-        {
-            return Err(invalid(error));
-        }
-    }
+    let id = lib.enqueue_install(profile, &review)?;
+    crate::drive_install_queue(
+        lib,
+        profile,
+        &api,
+        id,
+        &mut || session.check().is_ok(),
+        &mut |phase| session.phase(phase),
+    )?;
     session.check()?;
     let choice = lib
         .launch_candidates(profile, &release.id)?

@@ -536,6 +536,17 @@ impl Desktop {
             self.catalog_contents(ui, false);
         }
     }
+    fn loading_local(&self, ui: &mut egui::Ui) -> bool {
+        if self.profiles_loaded && self.snapshot.selected == self.active {
+            return false;
+        }
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label("Loading your library…");
+        });
+        true
+    }
+
     fn catalog_contents(&mut self, ui: &mut egui::Ui, compact: bool) {
         if compact {
             ui.label(RichText::new("Browse").size(27.0).strong());
@@ -546,6 +557,9 @@ impl Desktop {
                 "Browse",
                 "Software available from your selected server.",
             );
+        }
+        if self.loading_local(ui) {
+            return;
         }
         if self.active.is_none() {
             self.first_run(ui);
@@ -568,9 +582,12 @@ impl Desktop {
             }
             if let Some(p) = &profile {
                 ui.label(
-                    RichText::new(format!("Last updated {}", format_time(p.last_sync)))
-                        .small()
-                        .weak(),
+                    RichText::new(format!(
+                        "Last updated {}",
+                        format_time(self.snapshot.catalog_refresh.or(p.last_sync))
+                    ))
+                    .small()
+                    .weak(),
                 );
             }
         });
@@ -649,22 +666,41 @@ impl Desktop {
         apps.sort_by_key(|app| !app.preference.0);
         if apps.is_empty() {
             if self.snapshot.apps.is_empty() {
-                self.empty_panel(
-                    ui,
-                    "Nothing in this catalog yet",
-                    if profile
-                        .as_ref()
-                        .is_some_and(|p| p.connection_status == "authentication-required")
-                    {
-                        "Sign in to view this server's catalog."
-                    } else if self.syncing.contains(&self.active.as_ref().unwrap().0) {
-                        "Loading the catalog in the background…"
-                    } else {
-                        "Saved items will appear here after the first successful connection."
-                    },
-                    "Manage connection",
-                    None,
-                );
+                let p = profile.as_ref().unwrap();
+                if self.syncing.contains(&p.id.0) {
+                    ui.spinner();
+                    ui.label("Loading catalog…");
+                    return;
+                }
+                let (title, message) = if p.connection_status == "authentication-required" {
+                    (
+                        "Sign in to view the catalog",
+                        "This server requires an account.",
+                    )
+                } else if self.sync_errors.contains_key(&p.id.0)
+                    || p.archived
+                    || matches!(
+                        p.connection_status.as_str(),
+                        "unreachable"
+                            | "forbidden"
+                            | "incompatible"
+                            | "protocol-error"
+                            | "http-error"
+                    )
+                {
+                    (
+                        "Catalog unavailable",
+                        "No cached applications are available for this connection.",
+                    )
+                } else if self.snapshot.catalog_refresh.is_some() && current_catalog {
+                    (
+                        "This catalog is empty",
+                        "The last successful refresh found no applications.",
+                    )
+                } else {
+                    ("Waiting for catalog", "Connecting to your server…")
+                };
+                self.empty_panel(ui, title, message, "Manage connection", None);
             } else {
                 self.empty_panel(
                     ui,
@@ -1357,6 +1393,9 @@ impl Desktop {
             "My library",
             "Your applications and saved downloads. Available offline.",
         );
+        if self.loading_local(ui) {
+            return;
+        }
         ui.horizontal_wrapped(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut self.library_search)
@@ -1972,11 +2011,121 @@ impl Desktop {
             if worker::WINDOWS_INSTALL_ONLY {
                 worker::WINDOWS_INSTALL_NOTICE
             } else {
-                "One active transfer. New requests move to the front of the queue."
+                "One active transfer. New requests join the end of the queue."
             },
         );
+        if self.loading_local(ui) {
+            return;
+        }
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| self.download_items(ui));
+    }
+    fn download_items(&mut self, ui: &mut egui::Ui) {
+        let mut position = 0;
+        for job in self.snapshot.installs.clone() {
+            let title = self
+                .snapshot
+                .apps
+                .iter()
+                .find(|app| {
+                    app.releases
+                        .iter()
+                        .any(|r| r.release.id == job.review.release)
+                })
+                .map(|app| app.app.name.as_str())
+                .unwrap_or("Application");
+            let transfer = job
+                .source
+                .as_ref()
+                .and_then(|id| self.snapshot.jobs.iter().find(|j| &j.id == id));
+            let transferring = transfer.is_some_and(|j| {
+                matches!(
+                    j.state.as_str(),
+                    "Queued" | "Downloading" | "FetchingInventory"
+                )
+            });
+            design::surface(ui).show(ui, |ui| {
+                ui.set_width((ui.available_width() - 36.0).clamp(180.0, 900.0));
+                ui.label(RichText::new(title).size(19.0).strong());
+                if job.state == "Queued" {
+                    position += 1;
+                    ui.label(format!("Queued · {position}"));
+                } else if job.state == "Installing" {
+                    let phase = self.local_operations.get(&worker::standard_operation_key(
+                        &job.profile,
+                        &job.review.release,
+                    ));
+                    ui.label(phase.map(String::as_str).unwrap_or("Installing"));
+                    if transferring && let Some(t) = transfer {
+                        let live = self.live_progress.get(&t.id);
+                        let bytes = live
+                            .map_or(t.progress, |p| p.observation.received_bytes.max(t.progress));
+                        if t.expected_size > 0 {
+                            ui.add(
+                                egui::ProgressBar::new(
+                                    (bytes as f64 / t.expected_size as f64).clamp(0.0, 1.0) as f32,
+                                )
+                                .text(format!(
+                                    "{} / {}",
+                                    format_bytes(bytes),
+                                    format_bytes(t.expected_size)
+                                )),
+                            );
+                        } else {
+                            ui.spinner();
+                        }
+                        if let Some(live) = live
+                            && let Some(speed) = live.speed(Instant::now())
+                        {
+                            ui.horizontal(|ui| {
+                                ui.label(format!("{}/s", format_bytes(speed as u64)));
+                                if let Some(eta) = live.eta(t.expected_size, Instant::now()) {
+                                    ui.label(format!("About {} remaining", format_duration(eta)));
+                                }
+                            });
+                        }
+                    }
+                } else {
+                    ui.label(&job.state);
+                }
+                if let Some(error) = job.error.as_deref() {
+                    ui.label(error);
+                }
+                let actions: &[&str] = match job.state.as_str() {
+                    "Installing" if transferring => &["Pause", "Cancel"],
+                    "Queued" => &["Pause", "Move to front", "Cancel"],
+                    "Paused" => &["Resume", "Cancel"],
+                    "Failed" => &["Retry", "Cancel"],
+                    _ => &[],
+                };
+                ui.horizontal_wrapped(|ui| {
+                    for action in actions {
+                        if ui.button(*action).clicked() {
+                            self.send(Command::InstallControl(job.id, action.to_string()));
+                        }
+                    }
+                });
+            });
+        }
         let mut jobs = self.snapshot.jobs.clone();
-        jobs.sort_by_key(|job| (download_group(&job.state), job.queue_rank, job.created_at));
+        jobs.retain(|t| {
+            !self
+                .snapshot
+                .installs
+                .iter()
+                .any(|r| r.source.as_ref() == Some(&t.id))
+        });
+        jobs.sort_by_key(|job| {
+            (
+                download_group(&job.state),
+                std::cmp::Reverse(job.queue_rank),
+                job.created_at,
+            )
+        });
+        if jobs.is_empty() && !self.snapshot.installs.is_empty() {
+            return;
+        }
         if jobs.is_empty() {
             self.empty_panel(
                 ui,
@@ -2014,112 +2163,215 @@ impl Desktop {
             );
             return;
         }
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                let list_width = ui.available_width().min(940.0);
-                let mut current_group=None;
-                let mut queue_pos=0;
-                for job in &jobs {
-                    let group=download_group(&job.state);
-                    if current_group!=Some(group) {
-                        current_group=Some(group);
-                        ui.add_space(8.0);
-                        ui.label(RichText::new(match group {0=>"ACTIVE",1=>"UP NEXT",2=>"PAUSED",3=>"NEEDS ATTENTION",4=>"COMPLETED",_=>"CANCELLED"}).size(13.0).strong().color(design::palette(ui).muted));
-                        ui.add_space(7.0);
-                    }
-                    let live = self.live_progress.get(&job.id).cloned().filter(|_| matches!(job.state.as_str(), "Downloading" | "FetchingInventory" | "Verifying" | "Committing"));
-                    let now = Instant::now();
-                    let received = live.as_ref().map_or(job.progress, |p| p.observation.received_bytes.max(job.progress)).min(job.expected_size);
-                    let context=self.snapshot.job_context.get(&job.id).cloned();
-                    let title=context.as_ref().map_or("Artifact download",|c|c.0.as_str()).to_owned();
-                    let release=context.as_ref().map_or("Release".to_owned(),|c|if c.1=="Release"{"Release".to_owned()}else{format!("Version {}",c.1)});
-                    let server=context.as_ref().map_or("Saved server",|c|c.2.as_str()).to_owned();
-                    let kind = if job.artifact_id.starts_with("adtree:") {
-                        "Directory"
+        {
+            let list_width = ui.available_width().min(940.0);
+            let mut current_group = None;
+            let mut queue_pos = 0;
+            for job in &jobs {
+                let group = download_group(&job.state);
+                if current_group != Some(group) {
+                    current_group = Some(group);
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new(match group {
+                            0 => "ACTIVE",
+                            1 => "UP NEXT",
+                            2 => "PAUSED",
+                            3 => "NEEDS ATTENTION",
+                            4 => "COMPLETED",
+                            _ => "CANCELLED",
+                        })
+                        .size(13.0)
+                        .strong()
+                        .color(design::palette(ui).muted),
+                    );
+                    ui.add_space(7.0);
+                }
+                let live = self.live_progress.get(&job.id).cloned().filter(|_| {
+                    matches!(
+                        job.state.as_str(),
+                        "Downloading" | "FetchingInventory" | "Verifying" | "Committing"
+                    )
+                });
+                let now = Instant::now();
+                let received = live
+                    .as_ref()
+                    .map_or(job.progress, |p| {
+                        p.observation.received_bytes.max(job.progress)
+                    })
+                    .min(job.expected_size);
+                let context = self.snapshot.job_context.get(&job.id).cloned();
+                let title = context
+                    .as_ref()
+                    .map_or("Artifact download", |c| c.0.as_str())
+                    .to_owned();
+                let release = context.as_ref().map_or("Release".to_owned(), |c| {
+                    if c.1 == "Release" {
+                        "Release".to_owned()
                     } else {
-                        "File"
-                    };
-                    if group==1 {queue_pos+=1;}
-                    if group >= 4 {
-                        let local_path=self.snapshot.installations.iter()
-                            .find(|entry|entry.association_id==job.association_id && entry.artifact_id==job.artifact_id && entry.state=="Ready")
-                            .map(|entry|entry.path.clone())
-                            .or_else(||self.snapshot.files.iter().find(|entry|entry.association_id==job.association_id && entry.artifact_id==job.artifact_id).map(|entry|entry.path.clone()))
-                            .or_else(||self.snapshot.trees.iter().find(|entry|entry.association_id==job.association_id && entry.artifact_id==job.artifact_id).map(|entry|entry.path.clone()));
-                        let row=egui::Frame::new()
-                            .fill(design::palette(ui).surface)
-                            .corner_radius(9)
-                            .inner_margin(egui::Margin::symmetric(14, 10))
+                        format!("Version {}", c.1)
+                    }
+                });
+                let server = context
+                    .as_ref()
+                    .map_or("Saved server", |c| c.2.as_str())
+                    .to_owned();
+                let kind = if job.artifact_id.starts_with("adtree:") {
+                    "Directory"
+                } else {
+                    "File"
+                };
+                if group == 1 {
+                    queue_pos += 1;
+                }
+                if group >= 4 {
+                    let local_path = self
+                        .snapshot
+                        .installations
+                        .iter()
+                        .find(|entry| {
+                            entry.association_id == job.association_id
+                                && entry.artifact_id == job.artifact_id
+                                && entry.state == "Ready"
+                        })
+                        .map(|entry| entry.path.clone())
+                        .or_else(|| {
+                            self.snapshot
+                                .files
+                                .iter()
+                                .find(|entry| {
+                                    entry.association_id == job.association_id
+                                        && entry.artifact_id == job.artifact_id
+                                })
+                                .map(|entry| entry.path.clone())
+                        })
+                        .or_else(|| {
+                            self.snapshot
+                                .trees
+                                .iter()
+                                .find(|entry| {
+                                    entry.association_id == job.association_id
+                                        && entry.artifact_id == job.artifact_id
+                                })
+                                .map(|entry| entry.path.clone())
+                        });
+                    let row = egui::Frame::new()
+                        .fill(design::palette(ui).surface)
+                        .corner_radius(9)
+                        .inner_margin(egui::Margin::symmetric(14, 10))
+                        .show(ui, |ui| {
+                            ui.set_width((list_width - 28.0).max(220.0));
+                            let stored = if job.state == "Completed" {
+                                job.expected_size
+                            } else {
+                                job.progress
+                            };
+                            let when = if job.updated_at > 0 {
+                                format!(" · {}", format_time(Some(job.updated_at)))
+                            } else {
+                                String::new()
+                            };
+                            egui::CollapsingHeader::new(format!(
+                                "{} · {release} · {kind} · {}{when}",
+                                truncate(&title, 48),
+                                format_bytes(stored)
+                            ))
+                            .id_salt(("history", &job.id))
                             .show(ui, |ui| {
-                                ui.set_width((list_width - 28.0).max(220.0));
-                                let stored = if job.state == "Completed" { job.expected_size } else { job.progress };
-                                let when = if job.updated_at > 0 {
-                                    format!(" · {}", format_time(Some(job.updated_at)))
-                                } else {
-                                    String::new()
-                                };
-                                egui::CollapsingHeader::new(format!("{} · {release} · {kind} · {}{when}", truncate(&title, 48), format_bytes(stored)))
-                                    .id_salt(("history", &job.id))
-                                    .show(ui, |ui| {
-                                        if !worker::WINDOWS_INSTALL_ONLY && let Some(path)=&local_path && ui.button("Open folder").clicked(){self.send(Command::Reveal(path.clone()));}
-                                        #[cfg(windows)]
-                                        if job.state == "Cancelled" && ui.button("Remove cancelled download").clicked() {
-                                            self.send(Command::RemoveFailedDownload(job.id.clone()));
-                                        }
-                                        copy_line(ui, "Job ID", &job.id);
-                                        copy_line(ui, "Artifact ID", &job.artifact_id);
-                                        copy_line(ui, "Association ID", &job.association_id);
-                                    });
-                            });
-                        row.response.container_context_menu(|ui| {
-                            if !worker::WINDOWS_INSTALL_ONLY && let Some(path)=&local_path && ui.button("Open folder").clicked(){self.send(Command::Reveal(path.clone()));ui.close();}
-                            ui.menu_button("Technical details",|ui|{
-                                copy_line(ui,"Job ID",&job.id);
-                                copy_line(ui,"Artifact ID",&job.artifact_id);
-                                copy_line(ui,"Association ID",&job.association_id);
+                                if !worker::WINDOWS_INSTALL_ONLY
+                                    && let Some(path) = &local_path
+                                    && ui.button("Open folder").clicked()
+                                {
+                                    self.send(Command::Reveal(path.clone()));
+                                }
+                                #[cfg(windows)]
+                                if job.state == "Cancelled"
+                                    && ui.button("Remove cancelled download").clicked()
+                                {
+                                    self.send(Command::RemoveFailedDownload(job.id.clone()));
+                                }
+                                copy_line(ui, "Job ID", &job.id);
+                                copy_line(ui, "Artifact ID", &job.artifact_id);
+                                copy_line(ui, "Association ID", &job.association_id);
                             });
                         });
-                        ui.add_space(5.0);
-                        continue;
-                    }
-                    if group == 1 {
-                        let row = egui::Frame::new()
-                            .fill(design::palette(ui).surface)
-                            .corner_radius(10)
-                            .inner_margin(egui::Margin::symmetric(16, 12))
-                            .show(ui, |ui| {
-                                ui.set_width((list_width - 32.0).max(220.0));
-                                let narrow = list_width < 550.0;
-                                let action_width = if narrow { 70.0 } else { 190.0 };
-                                let title_width = (list_width - 32.0 - action_width - 12.0).max(110.0);
-                                ui.horizontal_top(|ui| {
-                                    ui.allocate_ui_with_layout(egui::vec2(title_width, 0.0),
-                                        egui::Layout::top_down(egui::Align::Min), |ui| {
-                                            ui.set_min_width(title_width);
-                                            ui.label(RichText::new(format!("{queue_pos}. {}", truncate(&title, if narrow { 36 } else { 70 })))
-                                                .size(17.0).strong()).on_hover_text(&title);
-                                            ui.label(RichText::new(format!("{release} · {kind} · {} saved", format_bytes(job.progress)))
-                                                .size(14.0).color(design::palette(ui).muted));
-                                        });
-                                    ui.allocate_ui_with_layout(egui::vec2(action_width, 0.0),
-                                        egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                            ui.menu_button("More", |ui| self.download_job_menu(ui, job))
-                                                .response.on_hover_text("Download actions");
-                                            if !narrow && ui.button("Download first").clicked() {
-                                                self.send(Command::MoveToTop(job.id.clone()));
-                                            }
-                                        });
-                                });
-                                if narrow && ui.small_button("Download first").clicked() {
-                                    self.send(Command::MoveToTop(job.id.clone()));
-                                }
+                    row.response.container_context_menu(|ui| {
+                        if !worker::WINDOWS_INSTALL_ONLY
+                            && let Some(path) = &local_path
+                            && ui.button("Open folder").clicked()
+                        {
+                            self.send(Command::Reveal(path.clone()));
+                            ui.close();
+                        }
+                        ui.menu_button("Technical details", |ui| {
+                            copy_line(ui, "Job ID", &job.id);
+                            copy_line(ui, "Artifact ID", &job.artifact_id);
+                            copy_line(ui, "Association ID", &job.association_id);
+                        });
+                    });
+                    ui.add_space(5.0);
+                    continue;
+                }
+                if group == 1 {
+                    let row = egui::Frame::new()
+                        .fill(design::palette(ui).surface)
+                        .corner_radius(10)
+                        .inner_margin(egui::Margin::symmetric(16, 12))
+                        .show(ui, |ui| {
+                            ui.set_width((list_width - 32.0).max(220.0));
+                            let narrow = list_width < 550.0;
+                            let action_width = if narrow { 70.0 } else { 190.0 };
+                            let title_width = (list_width - 32.0 - action_width - 12.0).max(110.0);
+                            ui.horizontal_top(|ui| {
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(title_width, 0.0),
+                                    egui::Layout::top_down(egui::Align::Min),
+                                    |ui| {
+                                        ui.set_min_width(title_width);
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{queue_pos}. {}",
+                                                truncate(&title, if narrow { 36 } else { 70 })
+                                            ))
+                                            .size(17.0)
+                                            .strong(),
+                                        )
+                                        .on_hover_text(&title);
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{release} · {kind} · {} saved",
+                                                format_bytes(job.progress)
+                                            ))
+                                            .size(14.0)
+                                            .color(design::palette(ui).muted),
+                                        );
+                                    },
+                                );
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(action_width, 0.0),
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.menu_button("More", |ui| {
+                                            self.download_job_menu(ui, job)
+                                        })
+                                        .response
+                                        .on_hover_text("Download actions");
+                                        if !narrow && ui.button("Download first").clicked() {
+                                            self.send(Command::MoveToTop(job.id.clone()));
+                                        }
+                                    },
+                                );
                             });
-                        row.response.container_context_menu(|ui| self.download_job_menu(ui, job));
-                        ui.add_space(7.0);
-                        continue;
-                    }
-                    design::surface(ui)
+                            if narrow && ui.small_button("Download first").clicked() {
+                                self.send(Command::MoveToTop(job.id.clone()));
+                            }
+                        });
+                    row.response
+                        .container_context_menu(|ui| self.download_job_menu(ui, job));
+                    ui.add_space(7.0);
+                    continue;
+                }
+                design::surface(ui)
                         .show(ui, |ui| {
                             ui.set_width((list_width - 36.0).max(220.0));
                             ui.label(RichText::new(&title).size(19.0).strong());
@@ -2234,9 +2486,9 @@ impl Desktop {
                                     if let Some(error) = &job.last_error { ui.label(RichText::new(error).small().monospace()); }
                                 });
                         });
-                    ui.add_space(8.0);
-                }
-            });
+                ui.add_space(8.0);
+            }
+        }
     }
     fn settings(&mut self, ui: &mut egui::Ui) {
         self.header(ui, "Settings", "Servers, storage and appearance.");

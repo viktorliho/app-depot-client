@@ -191,6 +191,17 @@ impl Desktop {
         if !declared(release) {
             return;
         }
+        if let Some(job) = self
+            .snapshot
+            .installs
+            .iter()
+            .find(|j| j.review.release == release.release.id)
+        {
+            if ui.button(&job.state).clicked() {
+                self.screen = crate::Screen::Downloads;
+            }
+            return;
+        }
         if let Some(state) = self.snapshot.standard.get(&release.release.id) {
             let pending = state.generations.iter().any(|g| {
                 matches!(

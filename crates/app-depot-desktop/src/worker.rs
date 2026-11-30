@@ -1,5 +1,6 @@
 //! Desktop commands and snapshots. All network, SQLite, hashing and image work stays here.
 
+use app_depot_core::install_queue::{InstallClaim, InstallRequest, InstallReview};
 use app_depot_core::{
     ServerProfileId,
     api::ApiClient,
@@ -8,11 +9,16 @@ use app_depot_core::{
     library::{Library, LibraryPaths, LocalIssue, Profile},
     managed::{Installation, StorageUsage},
     models::{App, Artifact, Association, DeclarationSnapshot, Release},
-    prerequisite::{PrerequisiteExecutor, PrerequisiteOutcome, PrerequisiteRequest},
+    prerequisite::PrerequisiteExecutor,
     release_install::ReleaseInstallation,
     secrets::{NativeSecrets, SecretStore},
     transfer::{DownloadJob, TransferObservation, TransferPhase, VerifiedFile},
     tree_download::{TreeFileProgress, VerifiedTree},
+};
+#[cfg(test)]
+use app_depot_core::{
+    install_queue::run_standard,
+    prerequisite::{PrerequisiteOutcome, PrerequisiteRequest},
 };
 use eframe::egui;
 use image::ImageReader;
@@ -67,7 +73,9 @@ pub struct Snapshot {
     pub selected: Option<ServerProfileId>,
     pub profiles: Vec<Profile>,
     pub apps: Vec<AppView>,
+    pub catalog_refresh: Option<i64>,
     pub jobs: Vec<DownloadJob>,
+    pub installs: Vec<InstallRequest>,
     pub job_context: HashMap<String, (String, String, String)>,
     pub files: Vec<VerifiedFile>,
     pub trees: Vec<VerifiedTree>,
@@ -109,6 +117,7 @@ pub enum Command {
         revision: String,
         selections: Selections,
     },
+    InstallControl(i64, String),
     InstallManifest {
         remember_release: bool,
         #[cfg(target_os = "linux")]
@@ -212,6 +221,75 @@ static MANIFEST_BUSY: AtomicBool = AtomicBool::new(false);
 pub(crate) fn manifest_platform() -> Option<&'static str> {
     app_depot_core::launch::host()
 }
+fn start_queued_install(
+    claim: InstallClaim,
+    session_token: Option<String>,
+    paths: LibraryPaths,
+    tx: Sender<Event>,
+    ctx: egui::Context,
+) {
+    MANIFEST_BUSY.store(true, Ordering::SeqCst);
+    thread::spawn(move || {
+        let profile = claim.request.profile.clone();
+        let key = standard_operation_key(&profile, &claim.request.review.release);
+        let result = Library::open(paths)
+            .map_err(|e| e.to_string())
+            .and_then(|mut lib| {
+                let events = tx.clone();
+                let paint = ctx.clone();
+                let sent = Mutex::new(Instant::now() - Duration::from_secs(1));
+                lib.observe_transfers(Arc::new(move |job, observation| {
+                    let at = Instant::now();
+                    let mut last = sent.lock().unwrap();
+                    if at.duration_since(*last) >= Duration::from_millis(150) {
+                        *last = at;
+                        send(
+                            &events,
+                            &paint,
+                            Event::Transfer {
+                                job: job.into(),
+                                at,
+                                observation,
+                            },
+                        );
+                    }
+                }));
+                let result = (|| {
+                    let mut session = HashMap::new();
+                    if let Some(token) = session_token {
+                        session.insert(profile.0.clone(), token);
+                    }
+                    let api = client(&lib.profile(&profile).map_err(|e| e.to_string())?, &session)?;
+                    lib.execute_install(&claim, &api, &mut || true, &mut |phase| {
+                        send(
+                            &tx,
+                            &ctx,
+                            Event::LocalOperation {
+                                id: key.clone(),
+                                phase: Some(phase.to_owned()),
+                            },
+                        )
+                    })
+                })();
+                lib.finish_install(claim, result.as_ref().err().map(String::as_str))
+                    .map_err(|e| e.to_string())?;
+                result
+            });
+        if let Err(error) = result {
+            send(&tx, &ctx, Event::Error(error));
+        }
+        MANIFEST_BUSY.store(false, Ordering::SeqCst);
+        send(
+            &tx,
+            &ctx,
+            Event::LocalOperation {
+                id: key,
+                phase: None,
+            },
+        );
+        send(&tx, &ctx, Event::JobChanged);
+    });
+}
 fn native_prerequisite_executor() -> Option<Box<dyn PrerequisiteExecutor>> {
     cfg!(windows).then(|| {
         Box::new(app_depot_core::prerequisite::NativeExecutor) as Box<dyn PrerequisiteExecutor>
@@ -223,87 +301,6 @@ pub(crate) fn native_prerequisites_available() -> bool {
 pub(crate) fn standard_operation_key(profile: &ServerProfileId, release: &str) -> String {
     format!("standard:{}:{release}", profile.0)
 }
-struct UnavailableExecutor;
-impl PrerequisiteExecutor for UnavailableExecutor {
-    fn execute(&mut self, _: &PrerequisiteRequest<'_>) -> PrerequisiteOutcome {
-        PrerequisiteOutcome::Failed("Native prerequisite execution is unavailable".into())
-    }
-}
-#[expect(
-    clippy::too_many_arguments,
-    reason = "bind the exact reviewed plan and consent"
-)]
-fn run_standard(
-    lib: &mut Library,
-    profile: &ServerProfileId,
-    release: &str,
-    plan: &str,
-    fingerprint: &str,
-    selected: &[String],
-    generation: Option<&str>,
-    retry: bool,
-    api: Option<&ApiClient>,
-    executor: Option<&mut dyn PrerequisiteExecutor>,
-    progress: &mut dyn FnMut(&str),
-) -> Result<(), String> {
-    let saved = lib
-        .prerequisite_requirements(profile, plan)
-        .map_err(|e| e.to_string())?;
-    if saved.fingerprint != fingerprint || saved.plan["releaseId"] != release {
-        return Err("Reviewed installation plan changed".into());
-    }
-    let generation = if let Some(g) = generation {
-        let state = lib
-            .release_installation(profile, release)
-            .map_err(|e| e.to_string())?
-            .ok_or("Installation no longer exists")?;
-        if !state.generations.iter().any(|entry| {
-            entry.id == g && entry.plan_id == plan && entry.state == "PrerequisitesPending"
-        }) {
-            return Err("Reviewed generation changed".into());
-        }
-        g.to_owned()
-    } else {
-        let state = lib
-            .install_saved_plan_with_progress(profile, plan, api, progress)
-            .map_err(|e| e.to_string())?;
-        if let Some(g) = state
-            .generations
-            .iter()
-            .rev()
-            .find(|g| g.plan_id == plan && g.state == "PrerequisitesPending")
-        {
-            g.id.clone()
-        } else {
-            return Ok(());
-        }
-    };
-    if !selected.is_empty() && executor.is_none() {
-        return Ok(());
-    }
-    let consent = lib
-        .confirm_prerequisites(profile, &generation, fingerprint, selected, retry)
-        .map_err(|e| e.to_string())?;
-    struct Adapter<'a>(&'a mut dyn PrerequisiteExecutor);
-    impl PrerequisiteExecutor for Adapter<'_> {
-        fn execute(&mut self, r: &PrerequisiteRequest<'_>) -> PrerequisiteOutcome {
-            self.0.execute(r)
-        }
-    }
-    let mut unavailable = UnavailableExecutor;
-    let mut adapter = Adapter(executor.unwrap_or(&mut unavailable));
-    lib.process_prerequisites_with_progress(
-        profile,
-        &generation,
-        &consent,
-        api,
-        &mut adapter,
-        progress,
-    )
-    .map_err(|e| e.to_string())?;
-    Ok(())
-}
-
 pub(crate) const WINDOWS_INSTALL_ONLY: bool = cfg!(windows);
 pub(crate) const WINDOWS_INSTALL_NOTICE: &str = "Windows supports File and Tree downloads. Retry resumes a failed transfer. Uninstall removes installation working copies and retains verified downloads.";
 
@@ -340,6 +337,7 @@ pub enum Event {
     },
     StorageUsage(StorageUsage),
     Jobs {
+        installs: Vec<InstallRequest>,
         profile: ServerProfileId,
         jobs: Vec<DownloadJob>,
         context: Option<HashMap<String, (String, String, String)>>,
@@ -677,6 +675,7 @@ fn send_jobs(
         tx,
         ctx,
         Event::Jobs {
+            installs: lib.install_requests(profile).map_err(|e| e.to_string())?,
             profile: profile.clone(),
             jobs,
             context,
@@ -716,6 +715,8 @@ pub(crate) fn snapshot(
         {
             result.cloud_groups = lib.cached_cloud_groups(id).map_err(|e| e.to_string())?;
         }
+        result.catalog_refresh = lib.catalog_refresh_time(id).map_err(|e| e.to_string())?;
+        result.installs = lib.install_requests(id).map_err(|e| e.to_string())?;
         result.jobs = lib.visible_jobs(id).map_err(|e| e.to_string())?;
     }
     for job in &result.jobs {
@@ -966,131 +967,42 @@ fn operation(
             retry,
         } => {
             let key = standard_operation_key(&profile, &release);
-            let p = match lib.profile(&profile) {
-                Ok(p) => p,
-                Err(e) => {
-                    send(
-                        tx,
-                        ctx,
-                        Event::LocalOperation {
-                            id: key,
-                            phase: None,
-                        },
-                    );
-                    return Err(e.to_string());
-                }
-            };
-            let api = if p.archived {
-                None
-            } else {
-                client(&p, memory).ok()
-            };
-            if MANIFEST_BUSY.swap(true, Ordering::SeqCst) {
-                send(
-                    tx,
-                    ctx,
-                    Event::LocalOperation {
-                        id: key,
-                        phase: None,
-                    },
-                );
-                return Err("Another installation is active".into());
-            }
-            let paths = paths.clone();
-            let tx = tx.clone();
-            let ctx = ctx.clone();
-            thread::spawn(move || {
-                send(
-                    &tx,
-                    &ctx,
-                    Event::LocalOperation {
-                        id: key.clone(),
-                        phase: Some("Downloading and preparing installation".into()),
-                    },
-                );
-                let mut executor = native_prerequisite_executor();
-                let result = Library::open(paths)
-                    .map_err(|e| e.to_string())
-                    .and_then(|mut lib| {
-                        #[cfg(target_os = "linux")]
-                        let saved = lib
-                            .prerequisite_requirements(&profile, &plan)
-                            .map_err(|e| e.to_string())?;
-                        #[cfg(target_os = "linux")]
-                        if saved.plan["platform"] == "windows/x86_64" {
-                            let app = saved.plan["appId"]
-                                .as_str()
-                                .ok_or("Missing plan application")?;
-                            let default =
-                                crate::preferences::load(&lib.paths.metadata)?.windows_runtime;
-                            let runtime = lib
-                                .selected_runtime(
-                                    &profile,
-                                    app,
-                                    runtime.as_deref().or(default.as_deref()),
-                                    &app_depot_core::compatibility::discover(),
-                                )
-                                .map_err(|e| e.to_string())?
-                                .ok_or("Selected Windows runtime is unavailable")?;
-                            let selected = runtime.executable();
-                            executor = Some(Box::new(
-                                lib.bind_application_runtime(&profile, &plan, selected)
-                                    .map_err(|e| e.to_string())?,
-                            ));
-                        }
-                        if remember_release {
-                            lib.prefer_install_plan(&profile, &plan)
-                                .map_err(|e| e.to_string())?;
-                        }
-                        run_standard(
-                            &mut lib,
-                            &profile,
-                            &release,
-                            &plan,
-                            &fingerprint,
-                            &choices,
-                            generation.as_deref(),
-                            retry,
-                            api.as_ref(),
-                            executor
-                                .as_mut()
-                                .map(|e| e.as_mut() as &mut dyn PrerequisiteExecutor),
-                            &mut |phase| {
-                                send(
-                                    &tx,
-                                    &ctx,
-                                    Event::LocalOperation {
-                                        id: key.clone(),
-                                        phase: Some(phase.to_owned()),
-                                    },
-                                )
-                            },
-                        )
-                    });
-                if let Err(e) = result {
-                    send(
-                        &tx,
-                        &ctx,
-                        Event::Error(format!(
-                            "Installation attempt (build {}, plan {plan}): {e}",
-                            env!("APP_DEPOT_SOURCE_REVISION")
-                        )),
-                    );
-                }
-                MANIFEST_BUSY.store(false, Ordering::SeqCst);
-                send(
-                    &tx,
-                    &ctx,
-                    Event::LocalOperation {
-                        id: key,
-                        phase: None,
-                    },
-                );
-                send(&tx, &ctx, Event::JobChanged);
-            });
-            return Ok(false);
+            send(
+                tx,
+                ctx,
+                Event::LocalOperation {
+                    id: key,
+                    phase: None,
+                },
+            );
+            #[cfg(target_os = "linux")]
+            let runtime =
+                runtime.or(crate::preferences::load(&lib.paths.metadata)?.windows_runtime);
+            #[cfg(not(target_os = "linux"))]
+            let runtime = None;
+            lib.enqueue_install(
+                &profile,
+                &InstallReview {
+                    prepare_only: false,
+                    remember_release,
+                    runtime,
+                    release,
+                    plan,
+                    fingerprint,
+                    selected: choices,
+                    generation,
+                    retry,
+                },
+            )
+            .map_err(|e| e.to_string())?;
+            return Ok(true);
         }
-        #[cfg(target_os = "linux")]
+        Command::InstallControl(id, action) => {
+            let profile = selected.as_ref().ok_or("Select a server")?;
+            lib.change_install_request(profile, id, &action)
+                .map_err(|e| e.to_string())?;
+            return Ok(true);
+        }
         Command::CancelPrerequisite { profile, release } => {
             lib.cancel_compatibility_prerequisite(&profile, &release)
                 .map_err(|e| e.to_string())?;
@@ -1170,7 +1082,7 @@ fn operation(
                                 e.to_string()
                             })?,
                     };
-                    lib.restore_account(&p, token, !memory.contains_key(&id.0))
+                    lib.restore_catalog_view(&p, token, !memory.contains_key(&id.0))
                         .map_err(|e| e.to_string())?;
                 }
             }
@@ -1323,15 +1235,12 @@ fn operation(
         } => {
             let p = lib.profile(&profile).map_err(|e| e.to_string())?;
             let api = client(&p, memory)?;
-            let job = match kind.as_str() {
+            match kind.as_str() {
                 "File" => lib.queue_file(&api, &profile, &release, &association),
                 "Tree" => lib.queue_tree(&api, &profile, &release, &association),
                 _ => return Err("unsupported Artifact kind".into()),
             }
             .map_err(|e| e.to_string())?;
-            if job.state == "Queued" {
-                lib.move_job_to_top(&job.id).map_err(|e| e.to_string())?;
-            }
         }
         #[cfg(windows)]
         Command::RemoveFailedDownload(id) => {
@@ -2194,12 +2103,13 @@ fn run(
                 }
             }
         }
-        if let Some(current) = active_download.as_deref()
-            && let (Ok(active), Ok(Some(next))) = (lib.job(current), lib.next_queued_job())
-            && next.id != current
-            && next.queue_rank > active.queue_rank
+        if active_download.is_none()
+            && !MANIFEST_BUSY.load(Ordering::SeqCst)
+            && Instant::now() >= next_download_try
+            && let Ok(Some(claim)) = lib.claim_install()
         {
-            let _ = lib.preempt_job(current);
+            let token = memory.get(&claim.request.profile.0).cloned();
+            start_queued_install(claim, token, paths.clone(), tx.clone(), ctx.clone());
         }
         if !MANIFEST_BUSY.load(Ordering::SeqCst)
             && active_download.is_none()
@@ -2349,28 +2259,11 @@ fn run(
                     &ctx,
                 );
             }
-            Ok(Command::InstallManifest {
-                profile, release, ..
-            }) if active_download.is_some() => {
-                send(
-                    &tx,
-                    &ctx,
-                    Event::LocalOperation {
-                        id: standard_operation_key(&profile, &release),
-                        phase: None,
-                    },
-                );
-                send(
-                    &tx,
-                    &ctx,
-                    Event::Error("Wait for the active download before installing".into()),
-                );
-            }
             Ok(cmd) => {
                 let priority_change =
                     matches!(&cmd, Command::Download { .. } | Command::MoveToTop(_));
                 let activate = match &cmd {
-                    Command::Refresh(Some(id)) => Some(id.clone()),
+                    Command::Refresh(Some(id)) => Some((id.clone(), selected.as_ref() != Some(id))),
                     _ => None,
                 };
                 let token_change = match &cmd {
@@ -2422,26 +2315,17 @@ fn run(
                         );
                     }
                 }
-                if priority_change
-                    && succeeded
-                    && let Some(current) = active_download.as_deref()
-                    && let (Ok(active), Ok(Some(next))) = (lib.job(current), lib.next_queued_job())
-                    && next.id != current
-                    && next.queue_rank > active.queue_rank
-                {
-                    let _ = lib.preempt_job(current);
-                }
                 if priority_change && succeeded {
                     next_download_try = Instant::now();
                 }
-                if let Some(id) = activate {
+                if let Some((id, first_view)) = activate {
                     schedule_sync(
                         &paths,
                         &lib,
                         &memory,
                         &mut refreshes,
                         &id,
-                        false,
+                        first_view,
                         &background_tx,
                         &tx,
                         &ctx,

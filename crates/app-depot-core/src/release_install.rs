@@ -323,6 +323,12 @@ mod coordinator {
             for (association, artifact) in &retained {
                 tx.execute("INSERT OR IGNORE INTO installation_sources(generation_id,association_id,artifact_id) VALUES (?1,?2,?3)",params![id,association,artifact])?;
             }
+            if let Some(request) = self.running_install {
+                tx.execute(
+                    "UPDATE install_request_work SET generation=? WHERE request=?",
+                    params![id, request],
+                )?;
+            }
             tx.commit()?;
             let prepared = (|| -> Result<(), LibraryError> {
                 #[cfg(windows)]
@@ -1014,6 +1020,14 @@ mod coordinator {
             }
             if matches!(job.state.as_str(), "Paused" | "Failed") {
                 job = self.retry_job(&job.id)?;
+            }
+            if let Some(request) = self.running_install
+                && self.conn.execute(
+                    "UPDATE install_request_work SET source=? WHERE request=? AND control IS NULL",
+                    params![job.id, request],
+                )? != 1
+            {
+                return Err(invalid("Installation suspended"));
             }
             let job = if artifact.starts_with("adfile:") {
                 self.run_file_job(client, &job.id, None)

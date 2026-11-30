@@ -96,6 +96,7 @@ struct Desktop {
     manifest_request: u64,
     standard_remove: Option<(ServerProfileId, String, String)>,
     snapshot: Snapshot,
+    profiles_loaded: bool,
     storage_usage: Option<StorageUsage>,
     active: Option<ServerProfileId>,
     screen: Screen,
@@ -181,6 +182,7 @@ impl Desktop {
             manifest_request: 0,
             standard_remove: None,
             snapshot: Snapshot::default(),
+            profiles_loaded: false,
             storage_usage: None,
             active: None,
             screen: Screen::Catalog,
@@ -285,6 +287,10 @@ impl Desktop {
         self.edit_allow_http = false;
         self.textures.clear();
         self.art_requested.clear();
+        self.snapshot.catalog_refresh = None;
+        self.snapshot.selected = None;
+        self.snapshot.cloud_groups.clear();
+        self.snapshot.job_context.clear();
         self.snapshot.apps.clear();
         self.snapshot.files.clear();
         self.snapshot.trees.clear();
@@ -295,6 +301,7 @@ impl Desktop {
         self.snapshot.prerequisites.clear();
         self.install_dialog = None;
         self.standard_remove = None;
+        self.snapshot.installs.clear();
         self.snapshot.jobs.clear();
         self.snapshot.launches.clear();
         self.launch_states.clear();
@@ -350,6 +357,7 @@ impl Desktop {
                             self.standard_remove = None;
                         }
                     }
+                    self.profiles_loaded = true;
                     self.snapshot.profiles = s.profiles;
                     self.snapshot.library_data = s.library_data;
                     self.snapshot.library_content = s.library_content;
@@ -367,12 +375,14 @@ impl Desktop {
                             .find(|p| !p.archived)
                             .map(|p| p.id.clone());
                         if let Some(id) = preferred.or(fallback) {
-                            self.select(id.clone());
-                            self.send(Command::Sync(id));
+                            self.select(id);
                         }
                     }
                     if selected.as_ref() == self.active.as_ref() {
+                        self.snapshot.selected = selected;
+                        self.snapshot.catalog_refresh = s.catalog_refresh;
                         self.snapshot.apps = s.apps;
+                        self.snapshot.installs = s.installs;
                         self.snapshot.jobs = s.jobs;
                         self.snapshot.job_context = s.job_context;
                         self.snapshot.files = s.files;
@@ -403,11 +413,13 @@ impl Desktop {
                 }
                 Event::StorageUsage(usage) => self.storage_usage = Some(usage),
                 Event::Jobs {
+                    installs,
                     profile,
                     jobs,
                     context,
                 } => {
                     if self.active.as_ref() == Some(&profile) {
+                        self.snapshot.installs = installs;
                         self.snapshot.jobs = jobs;
                         if let Some(context) = context {
                             self.snapshot.job_context = context;

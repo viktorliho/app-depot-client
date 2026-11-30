@@ -483,14 +483,14 @@ impl Library {
 
     pub fn next_queued_job(&self) -> Result<Option<DownloadJob>, LibraryError> {
         let id: Option<String> = self.conn.query_row(
-            "SELECT j.id FROM download_jobs j JOIN profiles p ON p.id=j.profile_id LEFT JOIN catalog_identity i ON i.profile_id=j.profile_id LEFT JOIN download_owners o ON o.job_id=j.id WHERE (i.profile_id IS NULL OR (i.server_id=o.server_id AND i.principal=COALESCE(o.user_id,'guest'))) AND j.state='Queued' AND p.archived=0 ORDER BY j.queue_rank DESC,j.created_at,j.id LIMIT 1",
+            "SELECT id FROM (SELECT id,installation FROM eligible_queue ORDER BY interrupted DESC,priority DESC,id LIMIT 1) WHERE installation=0",
             [], |r| r.get(0),
         ).optional()?;
         id.map(|id| self.job(&id)).transpose()
     }
 
     pub fn move_job_to_top(&mut self, id: &str) -> Result<DownloadJob, LibraryError> {
-        let changed=self.conn.execute("UPDATE download_jobs SET queue_rank=(SELECT COALESCE(MAX(queue_rank),0)+1 FROM download_jobs),updated_at=?2 WHERE id=?1 AND state IN ('Queued','Paused')",params![id,now()?])?;
+        let changed=self.conn.execute("UPDATE download_jobs SET queue_rank=(SELECT COALESCE(MAX(priority),0)+1 FROM queue_priorities),updated_at=?2 WHERE id=?1 AND state IN ('Queued','Paused')",params![id,now()?])?;
         if changed != 1 {
             return Err(invalid("job cannot be reprioritized"));
         }
@@ -523,7 +523,11 @@ impl Library {
     }
 
     pub(crate) fn lock_download_slot(&self) -> Result<File, LibraryError> {
-        let path = self.paths.metadata.join(".app-depot-download.lock");
+        self.try_queue_slot(".app-depot-download.lock")?
+            .ok_or_else(|| invalid("another application download holds the library slot"))
+    }
+    pub(crate) fn try_queue_slot(&self, name: &str) -> Result<Option<File>, LibraryError> {
+        let path = self.paths.metadata.join(name);
         #[cfg(windows)]
         let file = {
             match create_content_file(&path) {
@@ -559,9 +563,16 @@ impl Library {
                 return Err(invalid("download slot lock must be private"));
             }
         }
-        file.try_lock_exclusive()
-            .map_err(|_| invalid("another application download holds the library slot"))?;
-        Ok(file)
+        match file.try_lock_exclusive() {
+            Ok(()) => Ok(Some(file)),
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.raw_os_error() == fs2::lock_contended_error().raw_os_error() =>
+            {
+                Ok(None)
+            }
+            Err(e) => Err(e.into()),
+        }
     }
 
     pub(crate) fn lock_job(&self, id: &str) -> Result<File, LibraryError> {
@@ -742,7 +753,7 @@ impl Library {
         tx.execute("INSERT INTO releases(profile_id,id,app_id,metadata_json,last_seen) VALUES (?1,?2,?3,?4,0) ON CONFLICT(profile_id,id) DO UPDATE SET app_id=excluded.app_id,metadata_json=excluded.metadata_json",params![profile_id.0,release.id,release.app_id,serde_json::to_string(&release)?])?;
         tx.execute("INSERT INTO artifacts(profile_id,id,metadata_json,last_seen) VALUES (?1,?2,?3,0) ON CONFLICT(profile_id,id) DO UPDATE SET metadata_json=excluded.metadata_json",params![profile_id.0,artifact.id,serde_json::to_string(&artifact)?])?;
         tx.execute("INSERT INTO associations(profile_id,id,release_id,artifact_id,metadata_json,last_seen) VALUES (?1,?2,?3,?4,?5,0) ON CONFLICT(profile_id,id) DO UPDATE SET release_id=excluded.release_id,artifact_id=excluded.artifact_id,metadata_json=excluded.metadata_json",params![profile_id.0,association.id,association.release_id,association.artifact_id,serde_json::to_string(&association)?])?;
-        if let Err(error) = tx.execute("INSERT INTO download_jobs(id,profile_id,artifact_id,association_id,state,created_at,updated_at,expected_size,queue_rank) VALUES (?1,?2,?3,?4,'Queued',?5,?5,?6,(SELECT COALESCE(MAX(queue_rank),0)+1 FROM download_jobs))",params![id,profile_id.0,artifact.id,association.id,time,size as i64]) {
+        if let Err(error) = tx.execute("INSERT INTO download_jobs(id,profile_id,artifact_id,association_id,state,created_at,updated_at,expected_size,queue_rank) VALUES (?1,?2,?3,?4,'Queued',?5,?5,?6,(SELECT COALESCE(MIN(priority),0)-1 FROM queue_priorities))",params![id,profile_id.0,artifact.id,association.id,time,size as i64]) {
             drop(tx);
             if let Some(job) = self.active_association_job(profile_id, association_id)? {
                 self.authorize_job(&job.id,client)?;
@@ -808,7 +819,7 @@ impl Library {
         self.job(id)
     }
     pub fn retry_job(&mut self, id: &str) -> Result<DownloadJob, LibraryError> {
-        let changed=self.conn.execute("UPDATE download_jobs SET state='Queued',auto_resume=0,queue_rank=(SELECT COALESCE(MAX(queue_rank),0)+1 FROM download_jobs),last_error=NULL,updated_at=?2 WHERE id=?1 AND state IN ('Failed','Paused')",params![id,now()?])?;
+        let changed=self.conn.execute("UPDATE download_jobs SET state='Queued',auto_resume=0,queue_rank=(SELECT COALESCE(MIN(priority),0)-1 FROM queue_priorities),last_error=NULL,updated_at=?2 WHERE id=?1 AND state IN ('Failed','Paused')",params![id,now()?])?;
         if changed == 0 {
             return Err(invalid("job cannot be resumed or retried"));
         }
@@ -1168,10 +1179,19 @@ impl Library {
         pause_after: Option<u64>,
         observer: &mut dyn FnMut(TransferObservation),
     ) -> Result<DownloadJob, LibraryError> {
+        let _queue = self.transfer_queue_guard()?;
         let _slot = self.lock_download_slot()?;
         let mut network_bytes = 0;
         let _lock = self.lock_job(id)?;
         let job = self.job(id)?;
+        if self.running_install.is_none()
+            && job.state == "Queued"
+            && self.next_queued_job()?.is_none_or(|next| next.id != id)
+        {
+            return Err(invalid(
+                "another application download holds the library slot",
+            ));
+        }
         let profile = self.profile(&job.profile_id)?;
         if profile.archived || profile.origin != client.origin() {
             return Err(invalid("active profile and client origin must match"));
@@ -2654,7 +2674,7 @@ mod tests {
         let f = fixture(vec![1], "normal");
         let paths = f.library.paths.clone();
         let id = f.profile.clone();
-        f.library.conn.execute_batch("PRAGMA user_version=1; DROP TABLE prerequisite_attempts; DROP TABLE prerequisite_consents; DROP TABLE installation_sources; DROP TABLE installation_generations; DROP TABLE release_installations; DROP TABLE installation_plans; DROP TABLE installations; DROP TABLE tree_files; DROP INDEX download_jobs_active; ALTER TABLE download_jobs DROP COLUMN auto_resume; ALTER TABLE download_jobs DROP COLUMN queue_rank; ALTER TABLE download_jobs DROP COLUMN inventory_json; ALTER TABLE download_jobs DROP COLUMN inventory_etag; ALTER TABLE download_jobs DROP COLUMN association_id; ALTER TABLE download_jobs DROP COLUMN expected_size; ALTER TABLE download_jobs DROP COLUMN etag; ALTER TABLE download_jobs DROP COLUMN progress; ALTER TABLE download_jobs DROP COLUMN checkpoint_hash; ALTER TABLE download_jobs DROP COLUMN last_error; ALTER TABLE download_jobs DROP COLUMN updated_at; ALTER TABLE download_jobs DROP COLUMN attempts; ALTER TABLE verified_content DROP COLUMN association_id;").unwrap();
+        f.library.conn.execute_batch("PRAGMA user_version=1; DROP VIEW eligible_queue; DROP VIEW queue_priorities; DROP TABLE install_request_work; DROP TABLE install_requests; DROP TABLE prerequisite_attempts; DROP TABLE prerequisite_consents; DROP TABLE installation_sources; DROP TABLE installation_generations; DROP TABLE release_installations; DROP TABLE installation_plans; DROP TABLE installations; DROP TABLE tree_files; DROP INDEX download_jobs_active; ALTER TABLE download_jobs DROP COLUMN auto_resume; ALTER TABLE download_jobs DROP COLUMN queue_rank; ALTER TABLE download_jobs DROP COLUMN inventory_json; ALTER TABLE download_jobs DROP COLUMN inventory_etag; ALTER TABLE download_jobs DROP COLUMN association_id; ALTER TABLE download_jobs DROP COLUMN expected_size; ALTER TABLE download_jobs DROP COLUMN etag; ALTER TABLE download_jobs DROP COLUMN progress; ALTER TABLE download_jobs DROP COLUMN checkpoint_hash; ALTER TABLE download_jobs DROP COLUMN last_error; ALTER TABLE download_jobs DROP COLUMN updated_at; ALTER TABLE download_jobs DROP COLUMN attempts; ALTER TABLE verified_content DROP COLUMN association_id;").unwrap();
         let library = Library::open(paths).unwrap();
         assert_eq!(library.profile(&id).unwrap().name, "fixture");
     }
@@ -2663,7 +2683,7 @@ mod tests {
         let mut f = fixture(vec![1], "normal");
         let job = queue(&mut f);
         let paths = f.library.paths.clone();
-        f.library.conn.execute_batch("PRAGMA user_version=2; DROP TABLE prerequisite_attempts; DROP TABLE prerequisite_consents; DROP TABLE installation_sources; DROP TABLE installation_generations; DROP TABLE release_installations; DROP TABLE installation_plans; DROP TABLE installations; DROP TABLE tree_files; DROP INDEX download_jobs_active; ALTER TABLE download_jobs DROP COLUMN auto_resume; ALTER TABLE download_jobs DROP COLUMN queue_rank; ALTER TABLE download_jobs DROP COLUMN inventory_json; ALTER TABLE download_jobs DROP COLUMN inventory_etag; CREATE UNIQUE INDEX download_jobs_active ON download_jobs(profile_id,artifact_id,association_id) WHERE state IN ('Queued','Downloading','Verifying','Committing','Paused');").unwrap();
+        f.library.conn.execute_batch("PRAGMA user_version=2; DROP VIEW eligible_queue; DROP VIEW queue_priorities; DROP TABLE install_request_work; DROP TABLE install_requests; DROP TABLE prerequisite_attempts; DROP TABLE prerequisite_consents; DROP TABLE installation_sources; DROP TABLE installation_generations; DROP TABLE release_installations; DROP TABLE installation_plans; DROP TABLE installations; DROP TABLE tree_files; DROP INDEX download_jobs_active; ALTER TABLE download_jobs DROP COLUMN auto_resume; ALTER TABLE download_jobs DROP COLUMN queue_rank; ALTER TABLE download_jobs DROP COLUMN inventory_json; ALTER TABLE download_jobs DROP COLUMN inventory_etag; CREATE UNIQUE INDEX download_jobs_active ON download_jobs(profile_id,artifact_id,association_id) WHERE state IN ('Queued','Downloading','Verifying','Committing','Paused');").unwrap();
         let library = Library::open(paths).unwrap();
         assert_eq!(library.job(&job.id).unwrap().artifact_id, job.artifact_id);
         assert_eq!(library.job(&job.id).unwrap().state, "Queued");

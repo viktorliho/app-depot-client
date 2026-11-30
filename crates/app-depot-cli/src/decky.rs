@@ -344,6 +344,9 @@ pub(super) fn run_decky(options: &Options) -> Result<(), CliError> {
     let mut library = open_library(options)?;
     let args = &options.positional;
     match args.as_slice() {
+        [_, action] if action == "resume-installs" => {
+            crate::drain_install_queue(&mut library, None)?
+        }
         [_, action, id] if matches!(action.as_str(), "pair" | "password-login") => {
             super::device_login(
                 &mut library,

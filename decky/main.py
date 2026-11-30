@@ -194,6 +194,14 @@ class Plugin:
                 changed = True
         if changed:
             self._save(ledger)
+        self.queue_recovery = asyncio.create_task(self._resume_installs())
+
+    async def _resume_installs(self):
+        try:
+            await self._rust("decky", "resume-installs")
+        except (RpcFailure, RuntimeError) as error:
+            if not self.closing:
+                logging.getLogger(__name__).warning("Installation recovery: %s", error)
 
     async def _unload(self):
         self.closing = True
@@ -219,7 +227,7 @@ class Plugin:
                                or args[:3] == ("--json", "profile", "add")):
             raise ValueError("HTTP consent only applies to Server setup")
         match args:
-            case ("decky", "status" | "discover" | "installed"):
+            case ("decky", "status" | "discover" | "installed" | "resume-installs"):
                 pass
             case ("decky", "uninstall", profile, app, revision):
                 identity(profile)
@@ -299,7 +307,7 @@ class Plugin:
                 return None
             response = child.communicate(image if args == ("decky", "mute-grid") else token.encode())
             # Core observes the Server challenge lifetime and the advertised poll interval.
-            output, error = await response if args[:2] == ("decky", "pair") else await asyncio.wait_for(response, 180)
+            output, error = await response if args[:2] in (("decky", "pair"), ("decky", "resume-installs")) else await asyncio.wait_for(response, 180)
             if child.returncode:
                 try:
                     code = json.loads(error)["code"]
