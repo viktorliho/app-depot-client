@@ -1405,6 +1405,34 @@ fn drain_install_queue(
 }
 
 #[cfg(any(target_os = "linux", windows))]
+fn wake_install_worker(
+    library: &Library,
+    profile_id: &ServerProfileId,
+    allow_http: bool,
+) -> Result<(), CliError> {
+    use std::process::{Command, Stdio};
+    let mut worker = Command::new(std::env::current_exe().map_err(LibraryError::Io)?);
+    worker
+        .arg("--library-data")
+        .arg(&library.paths.metadata)
+        .arg("--library-content")
+        .arg(&library.paths.content)
+        .arg("--profile")
+        .arg(&profile_id.0);
+    if allow_http {
+        worker.arg("--allow-insecure-http");
+    }
+    worker
+        .args(["install", "run-queue"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(LibraryError::Io)?;
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", windows))]
 fn run_install(options: &Options) -> Result<(), CliError> {
     let profile_id = options
         .profile
@@ -1443,6 +1471,9 @@ fn run_install(options: &Options) -> Result<(), CliError> {
             _ => return Err(ApiError::Config("Unknown queue operation".into()).into()),
         };
         library.change_install_request(profile_id, id, op)?;
+        if matches!(op, "Resume" | "Retry") {
+            wake_install_worker(&library, profile_id, options.allow_insecure_http)?;
+        }
         return Ok(());
     }
     match options.positional.as_slice() {
@@ -1529,25 +1560,7 @@ fn run_install(options: &Options) -> Result<(), CliError> {
             };
             let id = library.enqueue_install(profile_id, &review)?;
             if options.positional.len() == 3 {
-                use std::process::{Command, Stdio};
-                let mut worker = Command::new(std::env::current_exe().map_err(LibraryError::Io)?);
-                worker
-                    .arg("--library-data")
-                    .arg(&library.paths.metadata)
-                    .arg("--library-content")
-                    .arg(&library.paths.content)
-                    .arg("--profile")
-                    .arg(&profile_id.0);
-                if options.allow_insecure_http {
-                    worker.arg("--allow-insecure-http");
-                }
-                worker
-                    .args(["install", "run-queue"])
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()
-                    .map_err(LibraryError::Io)?;
+                wake_install_worker(&library, profile_id, options.allow_insecure_http)?;
                 return Ok(print_json(&id)?);
             }
             let api = profile.connect(selected_token(&profile)?, options.allow_insecure_http)?;
