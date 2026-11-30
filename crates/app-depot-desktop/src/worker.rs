@@ -1003,6 +1003,7 @@ fn operation(
                 .map_err(|e| e.to_string())?;
             return Ok(true);
         }
+        #[cfg(target_os = "linux")]
         Command::CancelPrerequisite { profile, release } => {
             lib.cancel_compatibility_prerequisite(&profile, &release)
                 .map_err(|e| e.to_string())?;
