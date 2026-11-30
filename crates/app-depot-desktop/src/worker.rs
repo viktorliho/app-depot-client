@@ -73,6 +73,7 @@ pub struct Snapshot {
     pub trees: Vec<VerifiedTree>,
     pub local_issues: Vec<LocalIssue>,
     pub installations: Vec<Installation>,
+    pub cloud_groups: Vec<(String, String)>,
     pub standard: HashMap<String, Arc<ReleaseInstallation>>,
     pub plans: HashMap<String, Arc<SavedPlan>>,
     pub prerequisites: HashMap<String, serde_json::Value>,
@@ -324,6 +325,8 @@ impl Command {
 
 pub enum Event {
     #[cfg(any(target_os = "linux", windows))]
+    SaveConflict(Box<LaunchCandidate>, String, String),
+    #[cfg(any(target_os = "linux", windows))]
     Cloud(
         ServerProfileId,
         String,
@@ -354,6 +357,7 @@ pub enum Event {
     },
     Artwork {
         profile: ServerProfileId,
+        user: Option<String>,
         app: String,
         usage: ArtUse,
         binding: String,
@@ -576,9 +580,18 @@ impl Worker {
                     return Err(format!("{}: {}", candidate.status, candidate.reason));
                 }
                 #[cfg(any(windows, target_os = "linux"))]
-                let cloud = lib
-                    .cloud_before_play(&profile, &release)
-                    .map_err(|e| e.to_string())?;
+                let cloud = match lib.cloud_before_play(&profile, &release) {
+                    Err(app_depot_core::library::LibraryError::SaveConflict { user, app }) => {
+                        announce("Conflict", "Choose which saves to use".into());
+                        send(
+                            &tx,
+                            &ctx,
+                            Event::SaveConflict(Box::new(candidate), user, app),
+                        );
+                        return Ok(());
+                    }
+                    result => result.map_err(|e| e.to_string())?,
+                };
                 let mut child = lib
                     .play_declared(
                         &profile,
@@ -699,6 +712,10 @@ pub(crate) fn snapshot(
         ..Snapshot::default()
     };
     if let Some(id) = selected {
+        #[cfg(any(target_os = "linux", windows))]
+        {
+            result.cloud_groups = lib.cached_cloud_groups(id).map_err(|e| e.to_string())?;
+        }
         result.jobs = lib.visible_jobs(id).map_err(|e| e.to_string())?;
     }
     for job in &result.jobs {
@@ -1661,7 +1678,8 @@ fn operation(
     }
 }
 
-fn artwork_loop(rx: Receiver<ArtTask>, tx: Sender<Event>, ctx: egui::Context) {
+fn artwork_loop(paths: LibraryPaths, rx: Receiver<ArtTask>, tx: Sender<Event>, ctx: egui::Context) {
+    let cache = Library::open(paths).ok();
     for task in rx {
         let ArtTask {
             profile,
@@ -1674,9 +1692,28 @@ fn artwork_loop(rx: Receiver<ArtTask>, tx: Sender<Event>, ctx: egui::Context) {
         if let Some(token) = token {
             memory.insert(id.0.clone(), token);
         }
+        let role = match usage {
+            ArtUse::Grid => "grid",
+            ArtUse::Detail => "detail",
+        };
+        let cached = || {
+            cache
+                .as_ref()
+                .and_then(|lib| {
+                    lib.cached_catalog_artwork(&profile, &app, role)
+                        .ok()
+                        .flatten()
+                })
+                .and_then(|(item, bytes)| {
+                    decode_image(&bytes, item.width, item.height, &item.mime_type)
+                        .ok()
+                        .map(|image| (format!("{}:{}", item.id, item.digest), image))
+                })
+        };
         let result = client(&profile, &memory).and_then(|api| {
             let items = match api.list_artwork(&app) {
                 Ok(items) => items,
+                Err(app_depot_core::api::ApiError::Transport(_)) => return Ok(cached()),
                 Err(error) => return Err(error.to_string()),
             };
             let roles: &[&str] = match usage {
@@ -1696,7 +1733,11 @@ fn artwork_loop(rx: Receiver<ArtTask>, tx: Sender<Event>, ctx: egui::Context) {
                     .artwork_bytes(item)
                     .map_err(|e| e.to_string())
                     .and_then(|bytes| {
-                        decode_image(&bytes, item.width, item.height, &item.mime_type)
+                        let image = decode_image(&bytes, item.width, item.height, &item.mime_type)?;
+                        if let Some(lib) = &cache {
+                            let _ = lib.save_catalog_artwork(&profile, &app, role, item, &bytes);
+                        }
+                        Ok(image)
                     });
                 image.map(|image| Some((format!("{}:{}", item.id, item.digest), image)))
             } else {
@@ -1712,6 +1753,7 @@ fn artwork_loop(rx: Receiver<ArtTask>, tx: Sender<Event>, ctx: egui::Context) {
                     app,
                     usage,
                     binding,
+                    user: profile.account_id.clone(),
                     image,
                 },
             ),
@@ -1878,7 +1920,8 @@ fn run(
     thread::spawn({
         let tx = tx.clone();
         let ctx = ctx.clone();
-        move || artwork_loop(art_rx, tx, ctx)
+        let paths = paths.clone();
+        move || artwork_loop(paths, art_rx, tx, ctx)
     });
     let mut lib = match Library::open(paths.clone()) {
         Ok(mut lib) => {

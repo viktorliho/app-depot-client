@@ -109,6 +109,8 @@ struct Desktop {
     launch_states: HashMap<String, (String, String)>,
     local_operations: HashMap<String, String>,
     integrity_reports: HashMap<String, InstallationIntegrity>,
+    library_sort: usize,
+    library_search: String,
     search: String,
     sort_desc: bool,
     prefs: Preferences,
@@ -192,6 +194,8 @@ impl Desktop {
             launch_states: HashMap::new(),
             local_operations: HashMap::new(),
             integrity_reports: HashMap::new(),
+            library_sort: 0,
+            library_search: String::new(),
             search: String::new(),
             sort_desc: false,
             prefs,
@@ -302,6 +306,10 @@ impl Desktop {
         while let Ok(event) = self.worker.events.try_recv() {
             match event {
                 #[cfg(any(target_os = "linux", windows))]
+                Event::SaveConflict(candidate, user, app) => {
+                    self.open_play_conflict(candidate, user, app)
+                }
+                #[cfg(any(target_os = "linux", windows))]
                 Event::Cloud(profile, user, app, report) => {
                     if let Some(panel) = self
                         .cloud
@@ -371,6 +379,7 @@ impl Desktop {
                         self.snapshot.trees = s.trees;
                         self.snapshot.local_issues = s.local_issues;
                         self.snapshot.installations = s.installations;
+                        self.snapshot.cloud_groups = s.cloud_groups;
                         self.snapshot.standard = s.standard;
                         self.snapshot.plans = s.plans;
                         self.snapshot.prerequisites = s.prerequisites;
@@ -442,13 +451,18 @@ impl Desktop {
                 }
                 Event::Artwork {
                     profile,
+                    user,
                     app,
                     usage,
                     binding,
                     image,
                 } => {
                     if self.active.as_ref() == Some(&profile)
-                        && self.snapshot.apps.iter().any(|row| row.app.id == app)
+                        && self
+                            .snapshot
+                            .apps
+                            .iter()
+                            .any(|row| row.app.id == app && row.user == user)
                     {
                         let key = ArtKey {
                             profile: profile.0,

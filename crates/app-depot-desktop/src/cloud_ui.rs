@@ -7,6 +7,7 @@ pub(super) struct Panel {
     user: String,
     app: String,
     pub(super) report: Option<Result<Value, String>>,
+    play: Option<Box<app_depot_core::launch::LaunchCandidate>>,
     confirm: Option<(String, CloudAction)>,
 }
 impl Panel {
@@ -16,6 +17,163 @@ impl Panel {
 }
 
 impl Desktop {
+    pub(super) fn open_play_conflict(
+        &mut self,
+        play: Box<app_depot_core::launch::LaunchCandidate>,
+        user: String,
+        app: String,
+    ) {
+        let profile = play.profile_id.clone();
+        if self.active.as_ref() != Some(&profile) {
+            return;
+        }
+        self.cloud = Some(Panel {
+            profile: profile.clone(),
+            user: user.clone(),
+            app: app.clone(),
+            play: Some(play),
+            report: None,
+            confirm: None,
+        });
+        self.send(Command::Cloud {
+            profile,
+            user,
+            app,
+            action: CloudAction::Inspect,
+        });
+    }
+
+    pub(super) fn play_conflict_dialog(&mut self, ctx: &egui::Context) {
+        let Some(panel) = self.cloud.as_mut().filter(|panel| panel.play.is_some()) else {
+            return;
+        };
+        if self.active.as_ref() != Some(&panel.profile) {
+            self.cloud = None;
+            return;
+        }
+        let mut close = false;
+        let mut launch = false;
+        let mut action = None;
+        egui::Modal::new(egui::Id::unique("save-conflict")).show(ctx, |ui| {
+            ui.set_max_width(460.);
+            ui.heading("Choose which saves to use");
+            match &panel.report {
+                None => {
+                    ui.spinner();
+                }
+                Some(Err(error)) => {
+                    ui.label(error);
+                    if ui.button("Check again").clicked() {
+                        action = Some(CloudAction::Inspect);
+                    }
+                }
+                Some(Ok(report)) => {
+                    if report["offline"] == true {
+                        ui.label("Reconnect to compare these saves.");
+                        if ui.button("Check again").clicked() {
+                            action = Some(CloudAction::Inspect);
+                        }
+                    } else if let Some(g) = report["groups"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .find(|g| g["localStatus"] == "Conflict")
+                    {
+                        ui.label(
+                            g["title"]
+                                .as_str()
+                                .or(g["groupId"].as_str())
+                                .unwrap_or("Save group"),
+                        );
+                        if let (Some(source), Some(head)) =
+                            (g["alternative"].as_str(), g["head"]["id"].as_str())
+                        {
+                            if let Some(keys) = g["differences"].as_array() {
+                                ui.label(format!(
+                                    "Differing save entries: {}",
+                                    keys.iter()
+                                        .filter_map(|k| k.as_str())
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                ));
+                            }
+                            let local = g["history"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .find(|r| r["id"] == source);
+                            for (label, revision, decision) in [
+                                ("Local saves", local, "useAlternative"),
+                                ("Cloud saves", Some(&g["head"]), "keepHead"),
+                            ] {
+                                let selected = panel
+                                    .confirm
+                                    .as_ref()
+                                    .is_some_and(|(name, _)| name == label);
+                                if ui.selectable_label(selected, label).clicked() {
+                                    panel.confirm = Some((
+                                        label.into(),
+                                        CloudAction::Decide {
+                                            group: g["groupId"].as_str().unwrap_or_default().into(),
+                                            scope: g["scopeDigest"]
+                                                .as_str()
+                                                .unwrap_or_default()
+                                                .into(),
+                                            head: head.into(),
+                                            source: source.into(),
+                                            decision: decision.into(),
+                                            key: uuid::Uuid::new_v4().to_string(),
+                                        },
+                                    ));
+                                }
+                                if let Some(origin) = if decision == "useAlternative" {
+                                    Some("This device")
+                                } else {
+                                    g["cloudSource"].as_str()
+                                } {
+                                    ui.small(origin);
+                                }
+                                if let Some(time) = revision.and_then(|r| r["createdAt"].as_i64()) {
+                                    ui.small(format!(
+                                        "Published {}",
+                                        crate::views::format_time(Some(time.saturating_mul(1000)))
+                                    ));
+                                }
+                            }
+                            if ui
+                                .add_enabled(
+                                    panel.confirm.is_some(),
+                                    egui::Button::new("Use selected saves and play"),
+                                )
+                                .clicked()
+                            {
+                                action = panel.confirm.take().map(|(_, a)| a);
+                            }
+                        }
+                    } else {
+                        launch = true;
+                    }
+                }
+            }
+            close = ui.button("Cancel").clicked();
+        });
+        if close {
+            self.cloud = None;
+        } else if launch {
+            let candidate = panel.play.take().unwrap();
+            self.cloud = None;
+            self.start_candidate(&candidate);
+        } else if let Some(action) = action {
+            panel.report = None;
+            let command = Command::Cloud {
+                profile: panel.profile.clone(),
+                user: panel.user.clone(),
+                app: panel.app.clone(),
+                action,
+            };
+            self.send(command);
+        }
+    }
     pub(super) fn cloud_controls(
         &mut self,
         ui: &mut egui::Ui,
@@ -31,13 +189,14 @@ impl Desktop {
                 app: app.into(),
                 report: None,
                 confirm: None,
+                play: None,
             });
             action = Some(CloudAction::Inspect);
         }
         let Some(panel) = self
             .cloud
             .as_mut()
-            .filter(|p| p.matches(profile, user, app))
+            .filter(|p| p.play.is_none() && p.matches(profile, user, app))
         else {
             return;
         };
@@ -109,6 +268,13 @@ impl Desktop {
                                 panel.confirm = Some((format!("{label} · {group}"), act));
                             }
                         };
+                        if let (Some(source),Some(head))=(g["alternative"].as_str(),g["head"]["id"].as_str()) {
+                            for (label,decision) in [("Local saves","useAlternative"),("Cloud saves","keepHead")] {
+                                offer(ui,label,CloudAction::Decide{group:group.clone(),scope:scope.clone(),source:source.into(),head:head.into(),decision:decision.into(),key:uuid::Uuid::new_v4().to_string()});
+                            }
+                            return;
+                        }
+                        ui.collapsing("Save management and history",|ui|{
                         if g["enabled"] == true {
                             if g["pending"] == true {
                                 offer(
@@ -149,7 +315,7 @@ impl Desktop {
                                     let Some(source) = revision["id"].as_str() else {
                                         continue;
                                     };
-                                    ui.label(source);
+                                    ui.label(crate::views::format_time(revision["createdAt"].as_i64().and_then(|v|v.checked_mul(1000))));
                                     if source == head {
                                         continue;
                                     }
@@ -190,6 +356,7 @@ impl Desktop {
                                 },
                             );
                         }
+                        });
                     });
                 }
             }

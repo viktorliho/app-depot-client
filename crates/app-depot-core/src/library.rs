@@ -18,6 +18,8 @@ const MARKER: &str = ".app-depot-library-id";
 
 #[derive(Debug)]
 pub enum LibraryError {
+    LocalSaveEdits,
+    SaveConflict { user: String, app: String },
     Invalid(String),
     Io(std::io::Error),
     Sql(rusqlite::Error),
@@ -28,6 +30,10 @@ pub enum LibraryError {
 impl fmt::Display for LibraryError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::SaveConflict { .. } => f.write_str("Choose local or cloud saves before playing"),
+            Self::LocalSaveEdits => {
+                f.write_str("Local edits must be preserved before applying the cloud head")
+            }
             Self::Invalid(message) => write!(f, "local library: {message}"),
             Self::Io(error) => write!(f, "local library I/O: {error}"),
             Self::Sql(error) => write!(f, "local library SQLite: {error}"),
@@ -509,6 +515,30 @@ impl Library {
         conn.execute_batch("CREATE TABLE IF NOT EXISTS cloud_fresh_generations(generation TEXT PRIMARY KEY REFERENCES installation_generations(id) ON DELETE CASCADE, profile TEXT NOT NULL,server TEXT NOT NULL,user TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS cloud_initial(generation TEXT NOT NULL,server TEXT NOT NULL,user TEXT NOT NULL,group_id TEXT NOT NULL, PRIMARY KEY(generation,server,user,group_id));
         CREATE TABLE IF NOT EXISTS cloud_job_generations(stream INTEGER PRIMARY KEY REFERENCES cloud_jobs(stream) ON DELETE CASCADE,generation TEXT NOT NULL);")?;
+        conn.execute_batch("
+            CREATE TABLE IF NOT EXISTS generation_install_times(
+              generation TEXT PRIMARY KEY REFERENCES installation_generations(id) ON DELETE CASCADE, installed INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS generation_play_times(
+              generation TEXT NOT NULL REFERENCES installation_generations(id) ON DELETE CASCADE,
+              epoch INTEGER NOT NULL, played INTEGER NOT NULL, PRIMARY KEY(generation,epoch));
+            CREATE TRIGGER IF NOT EXISTS record_install_time AFTER UPDATE OF state ON installation_generations
+              WHEN NEW.state='Ready' AND OLD.state!='Ready' BEGIN
+                INSERT OR IGNORE INTO generation_install_times VALUES(NEW.id,unixepoch());
+              END;
+            CREATE TRIGGER IF NOT EXISTS record_play_time AFTER UPDATE OF process_id ON installation_generations
+              WHEN NEW.process_id IS NOT NULL BEGIN
+                INSERT OR REPLACE INTO generation_play_times SELECT NEW.id,ci.epoch,unixepoch()
+                FROM release_installations i JOIN catalog_identity ci ON ci.profile_id=i.profile_id
+                WHERE i.id=NEW.installation_id;
+              END;
+        ")?;
+        conn.execute_batch("CREATE TABLE IF NOT EXISTS cloud_decision_requests(
+            stream INTEGER PRIMARY KEY REFERENCES cloud_streams(id), generation TEXT NOT NULL,
+            scope TEXT NOT NULL, head TEXT NOT NULL, source TEXT NOT NULL, action TEXT NOT NULL, key TEXT NOT NULL)")?;
+        conn.execute_batch("CREATE TABLE IF NOT EXISTS catalog_artwork_cache(
+          profile TEXT NOT NULL REFERENCES profiles(id), epoch INTEGER NOT NULL, app TEXT NOT NULL,
+          role TEXT NOT NULL, metadata TEXT NOT NULL, bytes BLOB NOT NULL CHECK(length(bytes)<=8388608),
+          PRIMARY KEY(profile,epoch,app,role))")?;
         conn.execute_batch("CREATE TABLE IF NOT EXISTS cloud_decision_deletions(stream INTEGER PRIMARY KEY REFERENCES cloud_streams(id),revision TEXT NOT NULL,keys_json TEXT NOT NULL);CREATE TABLE IF NOT EXISTS cloud_rollback(stream INTEGER PRIMARY KEY REFERENCES cloud_apply(stream) ON DELETE CASCADE)")?;
         conn.execute_batch("CREATE TABLE IF NOT EXISTS release_history_order(profile_id TEXT NOT NULL, release_id TEXT NOT NULL, position INTEGER NOT NULL, PRIMARY KEY(profile_id,release_id), FOREIGN KEY(profile_id,release_id) REFERENCES releases(profile_id,id) ON DELETE CASCADE)")?;
         #[cfg(windows)]
@@ -1046,6 +1076,48 @@ impl Library {
     ) -> Result<Vec<Cached<Association>>, LibraryError> {
         self.cached_rows(id, "associations", Some(release_id))
     }
+    pub fn save_catalog_artwork(
+        &self,
+        profile: &Profile,
+        app: &str,
+        role: &str,
+        item: &Artwork,
+        bytes: &[u8],
+    ) -> Result<(), LibraryError> {
+        if item.app_id != app || bytes.len() as u64 != item.size {
+            return Err(invalid("Artwork binding changed"));
+        }
+        self.require_catalog_entry(&profile.id, "apps", app)?;
+        self.conn.execute("INSERT OR REPLACE INTO catalog_artwork_cache SELECT profile_id,epoch,?,?,?,? FROM catalog_identity
+            WHERE profile_id=? AND epoch=?",params![app,role,serde_json::to_string(item)?,bytes,profile.id.0,profile.epoch])?;
+        Ok(())
+    }
+
+    pub fn cached_catalog_artwork(
+        &self,
+        profile: &Profile,
+        app: &str,
+        role: &str,
+    ) -> Result<Option<(Artwork, Vec<u8>)>, LibraryError> {
+        use rusqlite::OptionalExtension;
+        use sha2::{Digest, Sha256};
+        self.require_catalog_entry(&profile.id, "apps", app)?;
+        let entry:Option<(String,Vec<u8>)>=self.conn.query_row(
+            "SELECT metadata,bytes FROM catalog_artwork_cache a JOIN catalog_identity ci ON ci.profile_id=a.profile AND ci.epoch=a.epoch
+             WHERE a.profile=? AND a.epoch=? AND a.app=? AND a.role=?",params![profile.id.0,profile.epoch,app,role],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+        let Some((raw, bytes)) = entry else {
+            return Ok(None);
+        };
+        let item: Artwork = serde_json::from_str(&raw)?;
+        if item.app_id != app
+            || bytes.len() as u64 != item.size
+            || format!("{:x}", Sha256::digest(&bytes)) != item.digest
+        {
+            return Err(invalid("Invalid cached artwork"));
+        }
+        Ok(Some((item, bytes)))
+    }
+
     pub fn cached_artifact(
         &self,
         id: &ServerProfileId,

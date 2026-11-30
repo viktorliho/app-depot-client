@@ -617,6 +617,77 @@ fn selection_path(options: &Options, profile: &str, app: &str) -> Result<PathBuf
         .join(format!("{profile}-{app}.json")))
 }
 
+fn review_cloud(
+    library: &mut Library,
+    choice: &LaunchCandidate,
+    session: &Session,
+) -> Result<LaunchCandidate, CliError> {
+    use app_depot_core::user_data::installed::CloudAction;
+    let profile = &choice.profile_id;
+    loop {
+        let (user, app) = match library.cloud_before_play(profile, &choice.release_id) {
+            Ok(_) => return Ok(choice.clone()),
+            Err(LibraryError::SaveConflict { user, app }) => (user, app),
+            Err(error) => return Err(error.into()),
+        };
+        let report =
+            library.device_cloud_panel(profile, None, &user, &app, CloudAction::Inspect)?;
+        let group = report["groups"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|g| g["localStatus"] == "Conflict")
+            .ok_or_else(|| {
+                LibraryError::Invalid("Reconnect to compare the current saves".into())
+            })?;
+        let field = |value: &Value| {
+            value.as_str().map(str::to_owned).ok_or_else(|| {
+                LibraryError::Invalid("Reconnect to compare the current saves".into())
+            })
+        };
+        let source = field(&group["alternative"])?;
+        let head = field(&group["head"]["id"])?;
+        let title = group["title"].as_str().unwrap_or("Save group");
+        let differences = group["differences"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let selected = session.choose(
+            "Choose which saves to use",
+            &format!("{title}\n{differences}"),
+            vec!["Local saves".into(), "Cloud saves".into()],
+        )?;
+        let label = if selected == 0 {
+            "Use local saves and play"
+        } else {
+            "Use cloud saves and play"
+        };
+        session.choose(label, title, vec!["Confirm".into()])?;
+        library.device_cloud_panel(
+            profile,
+            None,
+            &user,
+            &app,
+            CloudAction::Decide {
+                group: field(&group["groupId"])?,
+                scope: field(&group["scopeDigest"])?,
+                source,
+                head,
+                decision: if selected == 0 {
+                    "useAlternative"
+                } else {
+                    "keepHead"
+                }
+                .into(),
+                key: uuid::Uuid::new_v4().to_string(),
+            },
+        )?;
+    }
+}
+
 fn supervise(
     library: &mut Library,
     choice: &LaunchCandidate,
@@ -714,7 +785,10 @@ fn play(
     if let Some(i) = fast
         && choices[i].status == "Ready"
     {
-        return supervise(&mut library, &choices[i], &stop);
+        match supervise(&mut library, &choices[i], &stop) {
+            Err(CliError::Library(LibraryError::SaveConflict { .. })) => {}
+            other => return other,
+        }
     }
     let worker_options = options.clone();
     let app = app.to_owned();
@@ -725,7 +799,7 @@ fn play(
         let mut choices = candidates(&library, &profile, &app)?;
         // A cancellation may finish an atomic activation before control returns.
         if choices.len() == 1 && choices[0].status == "Ready" {
-            return Ok(choices[0].clone());
+            return review_cloud(&mut library, &choices[0], session);
         }
         let selected = saved.as_ref().and_then(|saved| {
             choices
@@ -748,7 +822,7 @@ fn play(
             )?
         {
             save_choice(&path, &choice)?;
-            return Ok(choice);
+            return review_cloud(&mut library, &choice, session);
         }
         let index = match selected {
             Some(i) => i,
@@ -812,7 +886,7 @@ fn play(
             first_play_in_library(&args, true, &mut library, &mut |s| session.phase(s))?;
         }
         save_choice(&path, choice)?;
-        Ok(choice.clone())
+        review_cloud(&mut library, choice, session)
     })?;
     if let Some(choice) = choice {
         let mut current = open_library(options)?;

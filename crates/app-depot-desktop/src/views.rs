@@ -688,25 +688,32 @@ impl Desktop {
             }
             return;
         }
-        let width = ui.max_rect().width().min(1400.0);
+        let width = ui.available_width().min(1400.0);
         let capacity = if self.prefs.grid {
             ((width + 14.0) / 300.0).floor().max(1.0) as usize
         } else {
             1
         };
         let columns = capacity.min(apps.len().max(1));
-        let card_width = ((width - 14.0 * (columns.saturating_sub(1)) as f32) / columns as f32)
-            .clamp(220.0, 430.0);
-        let row_height = if self.prefs.grid { 310.0 } else { 84.0 };
+        let card_width =
+            ((width - 14.0 * (columns.saturating_sub(1)) as f32) / columns as f32).min(430.0);
+
         let render_rows = |ui: &mut egui::Ui, range: std::ops::Range<usize>, this: &mut Self| {
             for row in range {
-                ui.horizontal(|ui| {
+                ui.horizontal_top(|ui| {
                     for view in apps.iter().skip(row * columns).take(columns) {
-                        if this.prefs.grid {
-                            this.app_card(ui, view, card_width);
-                        } else {
-                            this.app_row(ui, view, width);
-                        }
+                        let width = if this.prefs.grid { card_width } else { width };
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(width, 0.0),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                if this.prefs.grid {
+                                    this.app_card(ui, view, width);
+                                } else {
+                                    this.app_row(ui, view, width);
+                                }
+                            },
+                        );
                     }
                 });
                 ui.add_space(5.0);
@@ -717,8 +724,8 @@ impl Desktop {
         } else {
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
-                .show_rows(ui, row_height, apps.len().div_ceil(columns), |ui, range| {
-                    render_rows(ui, range, self);
+                .show(ui, |ui| {
+                    render_rows(ui, 0..apps.len().div_ceil(columns), self);
                 });
         }
     }
@@ -815,9 +822,7 @@ impl Desktop {
     }
     fn app_card(&mut self, ui: &mut egui::Ui, view: &AppView, width: f32) {
         let p = design::palette(ui);
-        let response = egui::Frame::new()
-            .fill(p.surface)
-            .corner_radius(13)
+        design::surface(ui)
             .inner_margin(egui::Margin::same(12))
             .show(ui, |ui| {
                 ui.vertical(|ui| {
@@ -867,39 +872,11 @@ impl Desktop {
                         }
                     });
                 });
-            })
-            .response;
-        let interaction = ui
-            .interact(
-                response.rect,
-                ui.scope_id().with(&view.app.id),
-                egui::Sense::click(),
-            )
-            .on_hover_cursor(egui::CursorIcon::PointingHand);
-        interaction
-            .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &view.app.name));
-        interaction.context_menu(|ui| {
-            self.manifest_browse_action(ui, view);
-            if ui.button("View details").clicked() {
-                self.selected_app = Some(view.app.id.clone());
-                ui.close();
-            }
-        });
-        if interaction.hovered() {
-            ui.painter().rect_stroke(
-                response.rect,
-                12.0,
-                egui::Stroke::new(2.0, p.accent),
-                egui::StrokeKind::Inside,
-            );
-        }
-        if interaction.clicked()
-            || (interaction.has_focus()
-                && ui.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space)))
-        {
-            self.selected_app = Some(view.app.id.clone());
-        }
-        self.manifest_browse_action(ui, view);
+                self.manifest_browse_action(ui, view);
+                if ui.button("View details").clicked() {
+                    self.selected_app = Some(view.app.id.clone());
+                }
+            });
     }
     fn app_row(&mut self, ui: &mut egui::Ui, view: &AppView, row_width: f32) {
         let p = design::palette(ui);
@@ -919,9 +896,7 @@ impl Desktop {
         };
         let summary =
             Self::app_summary(view).unwrap_or_else(|| format!("{} releases", view.releases.len()));
-        let response = egui::Frame::new()
-            .fill(p.surface)
-            .corner_radius(11)
+        design::surface(ui)
             .inner_margin(egui::Margin::same(12))
             .show(ui, |ui| {
                 ui.set_width((row_width - 24.0).max(0.0));
@@ -980,41 +955,11 @@ impl Desktop {
                         );
                     }
                 });
-            })
-            .response;
-        let interaction = ui
-            .interact(
-                response.rect,
-                ui.scope_id().with(("row", &view.app.id)),
-                egui::Sense::click(),
-            )
-            .on_hover_cursor(egui::CursorIcon::PointingHand);
-        interaction
-            .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &view.app.name));
-        if interaction.hovered() {
-            ui.painter().rect_stroke(
-                response.rect,
-                11.0,
-                egui::Stroke::new(2.0, p.accent),
-                egui::StrokeKind::Inside,
-            );
-        }
-        interaction.context_menu(|ui| {
-            self.manifest_browse_action(ui, view);
-
-            if ui.button("View details").clicked() {
-                self.selected_app = Some(view.app.id.clone());
-                ui.close();
-            }
-        });
-        if interaction.clicked()
-            || (interaction.has_focus()
-                && ui.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space)))
-        {
-            self.selected_app = Some(view.app.id.clone());
-        }
-        self.manifest_browse_action(ui, view);
-        ui.add_space(4.0);
+                self.manifest_browse_action(ui, view);
+                if ui.button("View details").clicked() {
+                    self.selected_app = Some(view.app.id.clone());
+                }
+            });
     }
     fn is_verified(&self, id: &str) -> bool {
         self.snapshot.files.iter().any(|f| f.association_id == id)
@@ -1061,7 +1006,10 @@ impl Desktop {
             .iter()
             .find(|candidate| matches!(candidate.status.as_str(), "Running" | "ProcessUnknown"))
         {
-            ui.label(&process.reason);
+            ui.label(&process.status);
+            ui.collapsing("Launch diagnostics", |ui| {
+                ui.label(&process.reason);
+            });
             return;
         }
         let has_playable = choices.iter().any(|c| launch_is_playable(&c.status));
@@ -1168,7 +1116,7 @@ impl Desktop {
             let narrow=hero_width < 650.0;
             let art_width=if narrow {(hero_width-44.0).min(300.0)} else {260.0};
             let art_height=if narrow {174.0} else {190.0};
-            egui::Frame::new().fill(palette.surface).corner_radius(14).inner_margin(egui::Margin::same(22)).show(ui, |ui| {
+            design::surface(ui).inner_margin(egui::Margin::same(22)).show(ui, |ui| {
                 ui.set_width((hero_width-44.0).max(0.0));
                 ui.with_layout(if narrow {egui::Layout::top_down(egui::Align::Min)} else {egui::Layout::left_to_right(egui::Align::Min)},|ui| {
                     self.request_art(ui,id,ArtUse::Detail,egui::vec2(art_width,art_height),&view.app.name);
@@ -1185,10 +1133,6 @@ impl Desktop {
                             });
                         }
 
-                        #[cfg(any(target_os = "linux", windows))]
-                        if let (Some(user),Some(profile))=(&view.user,self.active.clone()) {
-                            self.cloud_controls(ui,&profile,user,id);
-                        }
                         if let Some(developer)=info.as_ref().and_then(|c|c.developer.as_deref()) {
                             ui.label(RichText::new(format!("By {developer}")).size(15.0).color(palette.muted));
                         }
@@ -1212,11 +1156,11 @@ impl Desktop {
                                 self.start_candidate(candidate);
                             }
                             let version=view.releases.iter().find(|r|r.release.id==candidate.release_id).and_then(|r|r.release.version.as_deref()).filter(|v|!v.is_empty()).map_or("Saved release",|v|v);
-                            ui.label(RichText::new(format!("{version} · {}",candidate.label.as_deref().unwrap_or(&candidate.entry_id))).size(13.0).color(palette.muted));
+                            ui.label(RichText::new(version.to_owned()).size(13.0).color(palette.muted));
                         } else if action==PrimaryAction::ChooseLaunch {
                             ui.menu_button("Choose Play", |ui| self.play_options_menu(ui, &ready));
                         } else if let Some(process) = candidates.find(|c| matches!(c.status.as_str(), "Running" | "ProcessUnknown")) {
-                            ui.label(&process.reason);
+                            ui.label(&process.status);ui.collapsing("Launch diagnostics",|ui|{ui.label(&process.reason);});
                         } else if view.releases.iter().any(|r|r.direction.is_ok()) {
                             self.manifest_browse_action(ui,&view);
                         } else if let Some(release)=view.releases.first().filter(|_|view.releases.len()==1)
@@ -1266,6 +1210,16 @@ impl Desktop {
                     });
                 });
             });
+            #[cfg(any(target_os="linux",windows))]
+            if let (Some(user),Some(profile))=(&view.user,self.active.clone()) && view.releases.iter().any(|r|self.snapshot.standard.contains_key(&r.release.id)) {
+                ui.add_space(12.);
+                design::surface(ui).show(ui,|ui|{
+                    for (_,status) in self.snapshot.cloud_groups.iter().filter(|(release,_)|view.releases.iter().any(|r|r.release.id==*release)) {
+                        ui.label(format!("Cloud Saves · {status}"));
+                    }
+                    self.cloud_controls(ui,&profile,user,id);
+                });
+            }
             if let Some(description)=info.as_ref().and_then(|c|c.description.as_deref()) {
                 ui.add_space(24.0);
                 ui.label(RichText::new("About").size(21.0).strong());
@@ -1403,11 +1357,30 @@ impl Desktop {
             "My library",
             "Your applications and saved downloads. Available offline.",
         );
-        egui::ScrollArea::vertical()
-            .id_salt("standard-library")
-            .max_height((ui.available_height() * 0.55).max(140.0))
-            .show(ui, |ui| self.manifest_library(ui));
+        ui.horizontal_wrapped(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.library_search)
+                    .hint_text("Search installed applications"),
+            );
+            let labels = ["Name", "Last played", "Installation date"];
+            egui::ComboBox::from_id_salt("Library sort")
+                .selected_text(labels[self.library_sort])
+                .show_ui(ui, |ui| {
+                    for (i, label) in labels.iter().enumerate() {
+                        ui.selectable_value(&mut self.library_sort, i, *label);
+                    }
+                });
+            if ui.selectable_label(self.prefs.grid, "Grid").clicked() {
+                self.prefs.grid = true;
+                self.remember();
+            }
+            if ui.selectable_label(!self.prefs.grid, "List").clicked() {
+                self.prefs.grid = false;
+                self.remember();
+            }
+        });
         if worker::WINDOWS_INSTALL_ONLY {
+            self.manifest_library(ui);
             ui.label(worker::WINDOWS_INSTALL_NOTICE);
             ui.label("Install or verify a downloaded Artifact from its release details in Browse.");
             return;
@@ -1475,22 +1448,10 @@ impl Desktop {
                         })
                 })
         });
-        ui.horizontal(|ui| {
-            ui.label(design::eyebrow("YOUR COLLECTION", design::palette(ui)));
-            ui.add_space(12.0);
-            if ui.selectable_label(self.prefs.grid, "Grid").clicked() {
-                self.prefs.grid = true;
-                self.remember();
-            }
-            if ui.selectable_label(!self.prefs.grid, "List").clicked() {
-                self.prefs.grid = false;
-                self.remember();
-            }
-        });
-        ui.add_space(12.0);
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                self.manifest_library(ui);
                 for issue in &self.snapshot.local_issues {
                     egui::Frame::new().fill(design::palette(ui).surface).corner_radius(11).inner_margin(egui::Margin::same(16)).show(ui, |ui| {
                         ui.label(
@@ -3205,6 +3166,8 @@ impl eframe::App for Desktop {
         }
         self.setup_dialog(ui.ctx());
         self.confirmation(ui.ctx());
+        #[cfg(any(target_os = "linux", windows))]
+        self.play_conflict_dialog(ui.ctx());
         self.installation_dialog(ui.ctx());
         #[cfg(target_os = "linux")]
         if self.update_ack.is_some() && !self.update_ack_armed {

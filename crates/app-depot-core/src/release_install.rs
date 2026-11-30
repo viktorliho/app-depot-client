@@ -19,6 +19,8 @@ fn invalid(message: impl Into<String>) -> LibraryError {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Generation {
+    pub installed_at: Option<i64>,
+    pub last_played: Option<i64>,
     pub id: String,
     pub plan_id: String,
     pub state: String,
@@ -69,7 +71,7 @@ impl Library {
             return Ok(None);
         }
         // One query gives status a consistent SQLite snapshot across activation.
-        let mut stmt=self.conn.prepare("SELECT i.id,i.app_id,i.active_generation,g.id,g.plan_id,g.state,g.last_error FROM release_installations i LEFT JOIN installation_generations g ON g.installation_id=i.id WHERE i.profile_id=?1 AND i.release_id=?2 ORDER BY g.rowid")?;
+        let mut stmt=self.conn.prepare("SELECT i.id,i.app_id,i.active_generation,g.id,g.plan_id,g.state,g.last_error,t.installed,p.played FROM release_installations i LEFT JOIN installation_generations g ON g.installation_id=i.id LEFT JOIN generation_install_times t ON t.generation=g.id LEFT JOIN catalog_identity ci ON ci.profile_id=i.profile_id LEFT JOIN generation_play_times p ON p.generation=g.id AND p.epoch=ci.epoch WHERE i.profile_id=?1 AND i.release_id=?2 ORDER BY g.rowid")?;
         let mut rows = stmt.query(params![profile.0, release])?;
         let Some(first) = rows.next()? else {
             return Ok(None);
@@ -91,6 +93,8 @@ impl Library {
                     plan_id: row.get(4)?,
                     state: row.get(5)?,
                     last_error: row.get(6)?,
+                    installed_at: row.get(7)?,
+                    last_played: row.get(8)?,
                 });
             }
             current = rows.next()?;
@@ -1611,21 +1615,70 @@ mod tests {
                 .unwrap()
                 .to_owned();
             assert!(extra.exists());
-            lib.cloud_panel(
-                &profile,
-                &api,
-                &user,
-                &app,
-                CloudAction::Decide {
-                    group,
-                    scope,
-                    head: head.into(),
-                    source,
-                    decision: "keepHead".into(),
-                    key: id(),
-                },
-            )
-            .unwrap();
+            // Simulate a reinstallation with a retained published job and identical approved paths.
+            let old = "removed-generation";
+            lib.conn
+                .execute(
+                    "UPDATE cloud_bindings SET generation=? WHERE generation=?",
+                    params![old, generation],
+                )
+                .unwrap();
+            lib.conn
+                .execute(
+                    "UPDATE cloud_job_generations SET generation=? WHERE generation=?",
+                    params![old, generation],
+                )
+                .unwrap();
+            assert!(matches!(
+                lib.cloud_before_play(&profile, &release),
+                Err(LibraryError::SaveConflict { .. })
+            ));
+            assert_eq!(result["groups"][0]["pending"], false);
+            assert!(
+                lib.cloud_panel(
+                    &profile,
+                    &api,
+                    &user,
+                    &app,
+                    CloudAction::Decide {
+                        group: group.clone(),
+                        scope: scope.clone(),
+                        head: current.to_owned(),
+                        source: source.clone(),
+                        decision: "keepHead".into(),
+                        key: id(),
+                    }
+                )
+                .is_err()
+            );
+            assert!(extra.exists());
+            // The server may accept the decision before the client receives its response.
+            let retry_key = Uuid::new_v4();
+            lib.conn.execute("INSERT OR REPLACE INTO cloud_decision_requests SELECT id,?,?,?,?,?,? FROM cloud_streams WHERE app=? AND group_id=?",
+                params![generation,scope,head,source,"keepHead",retry_key.to_string(),app,group]).unwrap();
+            store
+                .decide(&stream, retry_key, head, &source, "keepHead")
+                .unwrap();
+            let resolved = lib
+                .cloud_panel(
+                    &profile,
+                    &api,
+                    &user,
+                    &app,
+                    CloudAction::Decide {
+                        group,
+                        scope,
+                        head: head.into(),
+                        source,
+                        decision: "keepHead".into(),
+                        key: id(),
+                    },
+                )
+                .unwrap();
+            assert_eq!(resolved["groups"][0]["localStatus"], "Synced");
+            assert_eq!(resolved["groups"][0]["pending"], false);
+            assert_eq!(resolved["groups"][0]["head"]["id"], head);
+            assert!(lib.cloud_before_play(&profile, &release).is_ok());
             assert!(!extra.exists());
             assert_eq!(fs::read(payload.join("Save/Save5.usa")).unwrap(), slot);
         }

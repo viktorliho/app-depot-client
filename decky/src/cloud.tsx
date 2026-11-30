@@ -3,7 +3,7 @@ import { ButtonItem, ConfirmModal, PanelSectionRow, showModal } from '@decky/ui'
 
 type Revision = {id: string; createdAt: number; conflict: boolean};
 type Group = {
-  groupId: string; title: string; scopeDigest: string; enabled: boolean; pending?: boolean;
+  groupId: string; title: string; scopeDigest: string; enabled: boolean; pending?: boolean; alternative?:string; differences?:string[];
   binding: {status: string; sources: {root: string; path: string; type: string; include?: string[]; exclude?: string[]; depth?:number; files?: string[]; properties?: {section:string;key:string}[]}[]};
   localStatus: string; head: Revision | null; history: Revision[];
 };
@@ -31,6 +31,16 @@ export function CloudSaves({request}:{request:(action:CloudAction)=>Promise<Clou
     {!data?.offline&&data?.groups.length===0&&<PanelSectionRow>No applicable save groups for the installed build.</PanelSectionRow>}
     {data?.groups.map(g=>{
       const target={group:g.groupId,scope:g.scopeDigest};
+      if(!data.offline && g.enabled && g.alternative && g.head){
+        const local=g.history.find(r=>r.id===g.alternative);
+        return <React.Fragment key={g.groupId}>
+          <PanelSectionRow>{g.title} · Choose which saves to use</PanelSectionRow>
+          {g.differences?.length ? <PanelSectionRow>{g.differences.join(', ')}</PanelSectionRow> : null}
+          {([['Local saves','useAlternative',local],['Cloud saves','keepHead',g.head]] as const).map(([label,decision,revision])=>
+            <PanelSectionRow key={decision}><ButtonItem disabled={busy} description={revision ? new Date(revision.createdAt*1000).toLocaleString() : undefined}
+              onClick={()=>confirm(label,g.title,{...target,action:'decide',source:g.alternative,head:g.head!.id,decision,key:crypto.randomUUID()})}>{label}</ButtonItem></PanelSectionRow>)}
+        </React.Fragment>;
+      }
       const sources=g.binding.sources.map(s=>[s.root+'/'+s.path,s.type,...(s.depth===undefined?[]:[`Depth ${s.depth}`]),...(s.exclude??[]).map(x=>`Exclude ${x}`),...(s.files??s.include??s.properties?.map(p=>p.section+'/'+p.key)??[])].join(' · ')).join('\n');
       return <React.Fragment key={g.groupId}>
         <PanelSectionRow>{g.title}{!data.offline && ` · Server policy ${g.enabled?'enabled':'disabled'}`} · This device · {g.localStatus}{g.pending?' · Upload pending':''}</PanelSectionRow>

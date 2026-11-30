@@ -15,7 +15,7 @@ tempfile = "3"
 ureq = { version = "2.12", default-features = false, features = ["tls"] }
 
 [features]
-decky = ["dep:eframe", "dep:image", "dep:base64", "dep:gilrs", "dep:libc", "dep:signal-hook"]
+decky = ["dep:eframe", "dep:image", "dep:base64", "dep:gilrs", "dep:libc", "dep:signal-hook", "dep:uuid"]
 
 [dependencies.eframe]
 version = "0.37"
@@ -37,3 +37,4 @@ optional = true
 gilrs = { version = "0.11.2", optional = true }
 libc = { version = "0.2", optional = true }
 signal-hook = { version = "0.4.6", optional = true }
+uuid = { version = "1", features = ["v4"], optional = true }

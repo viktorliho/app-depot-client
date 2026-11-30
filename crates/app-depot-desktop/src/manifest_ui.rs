@@ -445,285 +445,58 @@ impl Desktop {
             }
         }
         let mut entries: Vec<_> = self.snapshot.standard.clone().into_iter().collect();
-        entries.sort_by(|a, b| a.1.app_id.cmp(&b.1.app_id).then(a.0.cmp(&b.0)));
-        for (release, installation) in entries {
-            let title = self
-                .snapshot
+        let name = |app: &str| {
+            self.snapshot
                 .apps
                 .iter()
-                .find(|a| a.app.id == installation.app_id)
-                .map(|a| a.app.name.clone())
-                .unwrap_or_else(|| "Installed application".into());
+                .find(|v| v.app.id == app)
+                .map_or("Installed application", |v| v.app.name.as_str())
+                .to_lowercase()
+        };
+        entries.retain(|(_, installation)| {
+            name(&installation.app_id).contains(&self.library_search.to_lowercase())
+        });
+        entries.sort_by_cached_key(|(release, installation)| {
             let active = installation
                 .generations
                 .iter()
-                .find(|g| Some(&g.id) == installation.active_generation.as_ref());
-            let pending = installation.generations.iter().rev().find(|g| {
-                matches!(
-                    g.state.as_str(),
-                    "Preparing" | "PrerequisitesPending" | "Removing"
-                )
+                .find(|g| installation.active_generation.as_ref() == Some(&g.id));
+            let date = active.and_then(|g| match self.library_sort {
+                1 => g.last_played,
+                2 => g.installed_at,
+                _ => None,
             });
-            design::surface(ui).show(ui, |ui| {
-                ui.heading(&title);
-                if let Some(version) = self
-                    .snapshot
-                    .apps
-                    .iter()
-                    .flat_map(|a| &a.releases)
-                    .find(|r| r.release.id == release)
-                    .and_then(|r| r.release.version.as_deref())
-                {
-                    ui.label(format!("Version {version}"));
-                }
-                let busy = self
-                    .local_operations
-                    .get(&crate::worker::standard_operation_key(
-                        &installation.profile_id,
-                        &release,
-                    ))
-                    .cloned();
-                if let Some(phase) = &busy {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(phase);
-                    });
-                    let plan = pending
-                        .or(active)
-                        .and_then(|g| self.snapshot.plans.get(&g.plan_id))
-                        .and_then(|p| {
-                            serde_json::from_value::<installation::Plan>(p.plan.clone()).ok()
-                        });
-                    #[cfg(target_os = "linux")]
-                    if phase.starts_with("Running ")
-                        && plan
-                            .as_ref()
-                            .is_some_and(|p| p.platform == "windows/x86_64")
-                        && ui.button("Cancel prerequisite").clicked()
-                    {
-                        self.send(Command::CancelPrerequisite {
-                            profile: installation.profile_id.clone(),
-                            release: release.clone(),
-                        });
-                    }
-                    for job in self.snapshot.jobs.iter().filter(|j| {
-                        j.profile_id == installation.profile_id
-                            && plan.as_ref().is_some_and(|p| {
-                                p.files
-                                    .iter()
-                                    .flat_map(|f| f.values())
-                                    .chain(p.prerequisites.iter().flatten().map(|p| &p.file))
-                                    .any(|f| {
-                                        f.association_id == j.association_id
-                                            && f.artifact_id == j.artifact_id
-                                    })
-                            })
-                            && matches!(
-                                j.state.as_str(),
-                                "Queued"
-                                    | "FetchingInventory"
-                                    | "Downloading"
-                                    | "Verifying"
-                                    | "Committing"
-                            )
-                    }) {
-                        ui.add(
-                            egui::ProgressBar::new(if job.expected_size == 0 {
-                                0.0
-                            } else {
-                                job.progress as f32 / job.expected_size as f32
-                            })
-                            .text(format!(
-                                "{} / {}",
-                                crate::views::format_bytes(job.progress),
-                                crate::views::format_bytes(job.expected_size)
-                            )),
-                        );
-                    }
-                }
-                if active.is_some_and(|g| g.state == "Ready") {
-                    ui.label(if pending.is_some() {
-                        "Previous installation remains ready"
-                    } else {
-                        "Ready"
-                    });
-                    let candidates: Vec<_> = self
-                        .snapshot
-                        .launches
-                        .iter()
-                        .filter(|c| c.release_id == release && c.generation_id.is_some())
-                        .cloned()
-                        .collect();
-                    if candidates.is_empty() {
-                        ui.label("No declared Play target available");
-                    }
-                    for c in candidates {
-                        let key = format!("{}:{}", c.association_id, c.entry_id);
-                        let running = self.launch_states.get(&key).is_some_and(|(state, _)| {
-                            matches!(state.as_str(), "Starting" | "Preparing" | "Running")
-                        });
-                        if c.status == "Ready" {
-                            if ui
-                                .add_enabled(
-                                    !running,
-                                    egui::Button::new(if running {
-                                        "Running / starting"
-                                    } else {
-                                        "Play"
-                                    }),
-                                )
-                                .clicked()
-                            {
-                                self.start_candidate(&c);
-                            }
-                            if let Some((state, message)) = self.launch_states.get(&key) {
-                                ui.label(format!("{state}: {message}"));
-                            }
-                        } else {
-                            ui.label(&c.reason);
-                        }
-                    }
-                    if let Some(g) = active
-                        && let Some(progress) = self.snapshot.prerequisites.get(&g.id)
-                        && progress["consents"]
-                            .as_array()
-                            .is_some_and(|r| !r.is_empty())
-                    {
-                        ui.collapsing("Prerequisite results", |ui| {
-                            if let Some(round) =
-                                progress["consents"].as_array().and_then(|r| r.last())
-                                && let Some(attempts) = round["attempts"].as_array()
-                            {
-                                for a in attempts {
-                                    let name = progress["savedPlan"]["plan"]["prerequisites"]
-                                        .as_array()
-                                        .and_then(|p| {
-                                            p.iter().find(|p| p["id"] == a["prerequisiteId"])
-                                        })
-                                        .and_then(|p| p["name"].as_str())
-                                        .unwrap_or("Prerequisite");
-                                    ui.label(format!(
-                                        "{name}: {}",
-                                        attempt_label(a["state"].as_str().unwrap_or("Unknown"))
-                                    ));
-                                }
-                            }
-                        });
-                    }
-                    if ui
-                        .add_enabled(busy.is_none(), egui::Button::new("Verify"))
-                        .clicked()
-                    {
-                        self.send(Command::StandardVerify {
-                            profile: installation.profile_id.clone(),
-                            release: release.clone(),
-                        });
-                    }
-                    if pending.is_none()
-                        && let Some(g) = active
-                        && let Some(plan) = self.snapshot.plans.get(&g.plan_id).cloned()
-                        && ui
-                            .add_enabled(busy.is_none(), egui::Button::new("Reinstall…"))
-                            .clicked()
-                    {
-                        self.open_saved_install(&release, &title, plan, None, false);
-                    }
-                }
-                if let Some(g) = pending {
-                    ui.label(match g.state.as_str() {
-                        "Preparing" => "Preparing files",
-                        "PrerequisitesPending" => "Prerequisites pending",
-                        _ => "Removal pending",
-                    });
-                    if let Some(error) = &g.last_error {
-                        ui.label("Installation needs attention.");
-                        ui.collapsing("Failure details", |ui| {
-                            ui.label(format!("Last recorded failure for generation {}", g.id));
-                            ui.label(error);
-                        });
-                    }
-                    if g.state == "PrerequisitesPending"
-                        && !crate::worker::native_prerequisites_available()
-                        && self
-                            .snapshot
-                            .plans
-                            .get(&g.plan_id)
-                            .is_none_or(|p| p.plan["platform"] != "windows/x86_64")
-                    {
-                        ui.label("Native prerequisite execution is unavailable on this device.");
-                    }
-                    let progress = self.snapshot.prerequisites.get(&g.id);
-                    if g.state == "PrerequisitesPending"
-                        && progress
-                            .is_none_or(|p| p["consents"].as_array().is_none_or(|r| r.is_empty()))
-                        && let Some(plan) = self.snapshot.plans.get(&g.plan_id)
-                        && let Ok(p) =
-                            serde_json::from_value::<installation::Plan>(plan.plan.clone())
-                    {
-                        for pre in p.prerequisites.iter().flatten() {
-                            ui.label(format!(
-                                "{} — {}",
-                                pre.name,
-                                if pre.optional {
-                                    "Optional, awaiting review"
-                                } else {
-                                    "Required, awaiting authorization"
-                                }
-                            ));
-                        }
-                    }
-                    if let Some(progress) = progress
-                        && let Some(rounds) = progress["consents"].as_array()
-                    {
-                        for round in rounds.iter().rev().take(1) {
-                            if let Some(attempts) = round["attempts"].as_array() {
-                                for attempt in attempts {
-                                    let id = attempt["prerequisiteId"].as_str().unwrap_or("");
-                                    let name = progress["savedPlan"]["plan"]["prerequisites"]
-                                        .as_array()
-                                        .and_then(|p| p.iter().find(|p| p["id"] == id))
-                                        .and_then(|p| p["name"].as_str())
-                                        .unwrap_or("Prerequisite");
-                                    ui.label(format!(
-                                        "{name}: {}",
-                                        attempt_label(
-                                            attempt["state"].as_str().unwrap_or("Unknown")
-                                        )
-                                    ));
-                                }
-                            }
-                        }
-                    }
-                    if let Some(plan) = self.snapshot.plans.get(&g.plan_id).cloned()
-                        && g.state != "Removing"
-                        && ui
-                            .add_enabled(busy.is_none(), egui::Button::new("Review / resume…"))
-                            .clicked()
-                    {
-                        let retry = progress.is_some_and(|p| {
-                            p["consents"].as_array().is_some_and(|a| !a.is_empty())
-                        });
-                        self.open_saved_install(
-                            &release,
-                            &title,
-                            plan,
-                            (g.state == "PrerequisitesPending").then(|| g.id.clone()),
-                            retry,
-                        );
-                    }
-                }
-                if ui
-                    .add_enabled(busy.is_none(), egui::Button::new("Uninstall…"))
-                    .clicked()
-                {
-                    self.standard_remove = Some((
-                        installation.profile_id.clone(),
-                        release.clone(),
-                        title.clone(),
-                    ));
+            (
+                std::cmp::Reverse(date),
+                name(&installation.app_id),
+                release.clone(),
+            )
+        });
+        let width = ui.available_width();
+        let columns = if self.prefs.grid {
+            ((width / 300.).floor() as usize).max(1)
+        } else {
+            1
+        };
+        if entries.is_empty() && !self.library_search.is_empty() {
+            ui.label("No installed applications match your search.");
+        }
+        for row in entries.chunks(columns) {
+            ui.horizontal_top(|ui| {
+                for (release, installation) in row {
+                    let width = ((width - ui.spacing().item_spacing.x * (columns - 1) as f32)
+                        / columns as f32)
+                        .min(if self.prefs.grid { 420. } else { 1000. });
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(width, 0.),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            self.installed_card(ui, release, installation, width);
+                        },
+                    );
                 }
             });
-            ui.add_space(8.0);
+            ui.add_space(8.);
         }
         if let Some((profile, release, title)) = self.standard_remove.clone() {
             egui::Window::new("Uninstall application?")
@@ -741,6 +514,330 @@ impl Desktop {
                     }
                 });
         }
+    }
+
+    fn installed_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        release: &str,
+        installation: &app_depot_core::release_install::ReleaseInstallation,
+        width: f32,
+    ) {
+        let title = self
+            .snapshot
+            .apps
+            .iter()
+            .find(|a| a.app.id == installation.app_id)
+            .map(|a| a.app.name.clone())
+            .unwrap_or_else(|| "Installed application".into());
+        let active = installation
+            .generations
+            .iter()
+            .find(|g| Some(&g.id) == installation.active_generation.as_ref());
+        let pending = installation.generations.iter().rev().find(|g| {
+            matches!(
+                g.state.as_str(),
+                "Preparing" | "PrerequisitesPending" | "Removing"
+            )
+        });
+        design::surface(ui).show(ui, |ui| {
+            ui.set_width((width - 40.).max(40.));
+            let art = if self.prefs.grid {
+                egui::vec2(ui.available_width(), 116.)
+            } else {
+                egui::vec2(88., 54.)
+            };
+            ui.with_layout(
+                if self.prefs.grid {
+                    egui::Layout::top_down(egui::Align::Min)
+                } else {
+                    egui::Layout::left_to_right(egui::Align::Center)
+                },
+                |ui| {
+                    self.request_art(ui, &installation.app_id, crate::ArtUse::Grid, art, &title);
+                    if ui
+                        .link(egui::RichText::new(&title).size(20.).strong())
+                        .clicked()
+                    {
+                        self.selected_app = Some(installation.app_id.clone());
+                        self.screen = crate::Screen::Catalog;
+                    }
+                },
+            );
+            for (_, status) in self
+                .snapshot
+                .cloud_groups
+                .iter()
+                .filter(|(id, _)| id == release)
+            {
+                ui.label(format!("Cloud Saves · {status}"));
+            }
+            if self
+                .snapshot
+                .apps
+                .iter()
+                .find(|a| a.app.id == installation.app_id)
+                .is_some_and(|a| a.releases.iter().any(|r| r.update))
+            {
+                ui.label("Update available");
+            }
+            if let Some(version) = self
+                .snapshot
+                .apps
+                .iter()
+                .flat_map(|a| &a.releases)
+                .find(|r| r.release.id == release)
+                .and_then(|r| r.release.version.as_deref())
+            {
+                ui.label(format!("Version {version}"));
+            }
+            let busy = self
+                .local_operations
+                .get(&crate::worker::standard_operation_key(
+                    &installation.profile_id,
+                    release,
+                ))
+                .cloned();
+            if let Some(phase) = &busy {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(phase);
+                });
+                let plan = pending
+                    .or(active)
+                    .and_then(|g| self.snapshot.plans.get(&g.plan_id))
+                    .and_then(|p| {
+                        serde_json::from_value::<installation::Plan>(p.plan.clone()).ok()
+                    });
+                #[cfg(target_os = "linux")]
+                if phase.starts_with("Running ")
+                    && plan
+                        .as_ref()
+                        .is_some_and(|p| p.platform == "windows/x86_64")
+                    && ui.button("Cancel prerequisite").clicked()
+                {
+                    self.send(Command::CancelPrerequisite {
+                        profile: installation.profile_id.clone(),
+                        release: release.to_owned(),
+                    });
+                }
+                for job in self.snapshot.jobs.iter().filter(|j| {
+                    j.profile_id == installation.profile_id
+                        && plan.as_ref().is_some_and(|p| {
+                            p.files
+                                .iter()
+                                .flat_map(|f| f.values())
+                                .chain(p.prerequisites.iter().flatten().map(|p| &p.file))
+                                .any(|f| {
+                                    f.association_id == j.association_id
+                                        && f.artifact_id == j.artifact_id
+                                })
+                        })
+                        && matches!(
+                            j.state.as_str(),
+                            "Queued"
+                                | "FetchingInventory"
+                                | "Downloading"
+                                | "Verifying"
+                                | "Committing"
+                        )
+                }) {
+                    ui.add(
+                        egui::ProgressBar::new(if job.expected_size == 0 {
+                            0.0
+                        } else {
+                            job.progress as f32 / job.expected_size as f32
+                        })
+                        .text(format!(
+                            "{} / {}",
+                            crate::views::format_bytes(job.progress),
+                            crate::views::format_bytes(job.expected_size)
+                        )),
+                    );
+                }
+            }
+            if active.is_some_and(|g| g.state == "Ready") {
+                ui.label(if pending.is_some() {
+                    "Previous installation remains ready"
+                } else {
+                    "Ready"
+                });
+                let candidates: Vec<_> = self
+                    .snapshot
+                    .launches
+                    .iter()
+                    .filter(|c| c.release_id == release && c.generation_id.is_some())
+                    .cloned()
+                    .collect();
+                if candidates.is_empty() {
+                    ui.label("No declared Play target available");
+                }
+                for c in candidates {
+                    let key = format!("{}:{}", c.association_id, c.entry_id);
+                    let running = self.launch_states.get(&key).is_some_and(|(state, _)| {
+                        matches!(state.as_str(), "Starting" | "Preparing" | "Running")
+                    });
+                    if c.status == "Ready" {
+                        if ui
+                            .add_enabled(
+                                !running,
+                                egui::Button::new(if running {
+                                    "Running / starting"
+                                } else {
+                                    "Play"
+                                }),
+                            )
+                            .clicked()
+                        {
+                            self.start_candidate(&c);
+                        }
+                        if let Some((state, message)) = self.launch_states.get(&key) {
+                            ui.label(state);
+                            ui.collapsing("Launch diagnostics", |ui| {
+                                ui.label(message);
+                            });
+                        }
+                    } else {
+                        ui.label(&c.reason);
+                    }
+                }
+                if let Some(g) = active
+                    && let Some(progress) = self.snapshot.prerequisites.get(&g.id)
+                    && progress["consents"]
+                        .as_array()
+                        .is_some_and(|r| !r.is_empty())
+                {
+                    ui.collapsing("Prerequisite results", |ui| {
+                        if let Some(round) = progress["consents"].as_array().and_then(|r| r.last())
+                            && let Some(attempts) = round["attempts"].as_array()
+                        {
+                            for a in attempts {
+                                let name = progress["savedPlan"]["plan"]["prerequisites"]
+                                    .as_array()
+                                    .and_then(|p| p.iter().find(|p| p["id"] == a["prerequisiteId"]))
+                                    .and_then(|p| p["name"].as_str())
+                                    .unwrap_or("Prerequisite");
+                                ui.label(format!(
+                                    "{name}: {}",
+                                    attempt_label(a["state"].as_str().unwrap_or("Unknown"))
+                                ));
+                            }
+                        }
+                    });
+                }
+            }
+            if let Some(g) = pending {
+                ui.label(match g.state.as_str() {
+                    "Preparing" => "Preparing files",
+                    "PrerequisitesPending" => "Prerequisites pending",
+                    _ => "Removal pending",
+                });
+                if let Some(error) = &g.last_error {
+                    ui.label("Installation needs attention.");
+                    ui.collapsing("Failure details", |ui| {
+                        ui.label(format!("Last recorded failure for generation {}", g.id));
+                        ui.label(error);
+                    });
+                }
+                if g.state == "PrerequisitesPending"
+                    && !crate::worker::native_prerequisites_available()
+                    && self
+                        .snapshot
+                        .plans
+                        .get(&g.plan_id)
+                        .is_none_or(|p| p.plan["platform"] != "windows/x86_64")
+                {
+                    ui.label("Native prerequisite execution is unavailable on this device.");
+                }
+                let progress = self.snapshot.prerequisites.get(&g.id);
+                if g.state == "PrerequisitesPending"
+                    && progress
+                        .is_none_or(|p| p["consents"].as_array().is_none_or(|r| r.is_empty()))
+                    && let Some(plan) = self.snapshot.plans.get(&g.plan_id)
+                    && let Ok(p) = serde_json::from_value::<installation::Plan>(plan.plan.clone())
+                {
+                    for pre in p.prerequisites.iter().flatten() {
+                        ui.label(format!(
+                            "{} — {}",
+                            pre.name,
+                            if pre.optional {
+                                "Optional, awaiting review"
+                            } else {
+                                "Required, awaiting authorization"
+                            }
+                        ));
+                    }
+                }
+                if let Some(progress) = progress
+                    && let Some(rounds) = progress["consents"].as_array()
+                {
+                    for round in rounds.iter().rev().take(1) {
+                        if let Some(attempts) = round["attempts"].as_array() {
+                            for attempt in attempts {
+                                let id = attempt["prerequisiteId"].as_str().unwrap_or("");
+                                let name = progress["savedPlan"]["plan"]["prerequisites"]
+                                    .as_array()
+                                    .and_then(|p| p.iter().find(|p| p["id"] == id))
+                                    .and_then(|p| p["name"].as_str())
+                                    .unwrap_or("Prerequisite");
+                                ui.label(format!(
+                                    "{name}: {}",
+                                    attempt_label(attempt["state"].as_str().unwrap_or("Unknown"))
+                                ));
+                            }
+                        }
+                    }
+                }
+                if let Some(plan) = self.snapshot.plans.get(&g.plan_id).cloned()
+                    && g.state != "Removing"
+                    && ui
+                        .add_enabled(busy.is_none(), egui::Button::new("Review / resume…"))
+                        .clicked()
+                {
+                    let retry = progress
+                        .is_some_and(|p| p["consents"].as_array().is_some_and(|a| !a.is_empty()));
+                    self.open_saved_install(
+                        release,
+                        &title,
+                        plan,
+                        (g.state == "PrerequisitesPending").then(|| g.id.clone()),
+                        retry,
+                    );
+                }
+            }
+            ui.menu_button("Manage", |ui| {
+                if active.is_some_and(|g| g.state == "Ready") {
+                    if ui
+                        .add_enabled(busy.is_none(), egui::Button::new("Verify"))
+                        .clicked()
+                    {
+                        self.send(Command::StandardVerify {
+                            profile: installation.profile_id.clone(),
+                            release: release.to_owned(),
+                        });
+                    }
+                    if pending.is_none()
+                        && let Some(g) = active
+                        && let Some(plan) = self.snapshot.plans.get(&g.plan_id).cloned()
+                        && ui
+                            .add_enabled(busy.is_none(), egui::Button::new("Reinstall…"))
+                            .clicked()
+                    {
+                        self.open_saved_install(release, &title, plan, None, false);
+                    }
+                }
+                if ui
+                    .add_enabled(busy.is_none(), egui::Button::new("Uninstall…"))
+                    .clicked()
+                {
+                    self.standard_remove = Some((
+                        installation.profile_id.clone(),
+                        release.to_owned(),
+                        title.clone(),
+                    ));
+                }
+            });
+        });
     }
 }
 

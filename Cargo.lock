@@ -87,6 +87,7 @@ dependencies = [
  "signal-hook",
  "tempfile",
  "ureq",
+ "uuid",
 ]
 
 [[package]]

@@ -257,12 +257,38 @@ impl InstalledScope {
             return Err(invalid("Account changed during cloud import"));
         }
         let fresh:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM cloud_fresh_generations WHERE generation=? AND profile=? AND server=? AND user=?)",params![self.generation,profile.0,owner.server.to_string(),owner.user.to_string()],|r|r.get(0))?;
+        let mut inherited = false;
         if automatic {
-            let pending:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM cloud_streams s JOIN cloud_jobs j ON j.stream=s.id WHERE server=? AND user=? AND app=? AND group_id=? AND format=?)",params![owner.server.to_string(),owner.user.to_string(),self.app,g.group_id,g.binding.format_id],|r|r.get(0))?;
-            if pending {
-                return Err(invalid(
-                    "Review pending cloud data before registering a new binding",
-                ));
+            use rusqlite::OptionalExtension;
+            let pending: Option<(i64,String,bool)> = tx.query_row(
+                "SELECT j.stream,j.request, j.alternative IS NOT NULL AND EXISTS(
+                    SELECT 1 FROM cloud_job_generations job JOIN cloud_bindings old USING(generation)
+                    WHERE job.stream=j.stream AND old.profile=? AND old.server=s.server
+                    AND old.user=s.user AND old.group_id=s.group_id AND old.digest=?
+                    AND NOT EXISTS(SELECT 1 FROM installation_generations i WHERE i.id=old.generation)
+                    AND NOT EXISTS(SELECT 1 FROM cloud_followup f WHERE f.stream=j.stream))
+                 FROM cloud_streams s JOIN cloud_jobs j ON j.stream=s.id
+                 WHERE s.server=? AND s.user=? AND s.app=? AND s.group_id=? AND s.format=?",
+                params![profile.0,g.scope_digest,owner.server.to_string(),owner.user.to_string(),self.app,g.group_id,g.binding.format_id],
+                |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
+            if let Some((stream, request, retained)) = pending {
+                let staged: crate::api::user_data::Upload = serde_json::from_str(&request)?;
+                if !retained
+                    || staged.env.release_id != self.env.release_id
+                    || staged.env.runtime != self.env.runtime
+                    || staged.env.host_platform != self.env.host_platform
+                    || staged.scope_digest != g.scope_digest
+                    || capture(&g.binding.sources, roots)?.inventory() != staged.inventory
+                {
+                    return Err(invalid(
+                        "Review pending cloud data before registering a new binding",
+                    ));
+                }
+                tx.execute(
+                    "UPDATE cloud_job_generations SET generation=? WHERE stream=?",
+                    params![self.generation, stream],
+                )?;
+                inherited = true;
             }
         }
         for src in &g.binding.sources {
@@ -281,7 +307,8 @@ impl InstalledScope {
             if automatic {
                 let exact:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM cloud_local_owners WHERE path=? AND profile=? AND server=? AND user=?)",params![path,profile.0,owner.server.to_string(),owner.user.to_string()],|r|r.get(0))?;
                 let overlap:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM cloud_local_owners WHERE (path!=? OR profile!=? OR server!=? OR user!=?) AND (path=? OR instr(path||'/',?||'/')=1 OR instr(?||'/',path||'/')=1))",params![path,profile.0,owner.server.to_string(),owner.user.to_string(),path,path,path],|r|r.get(0))?;
-                if overlap
+                if inherited && !exact
+                    || overlap
                     || !(exact
                         || (src.root == "install" || fresh && src.root == "managedAppData")
                             && super::capture::pristine(&roots[&src.root], &src.path, fresh)?)
@@ -317,7 +344,7 @@ impl InstalledScope {
                 "Enabled"
             ],
         )?;
-        if automatic {
+        if automatic && !inherited {
             tx.execute(
                 "INSERT OR IGNORE INTO cloud_initial VALUES(?,?,?,?)",
                 params![
@@ -428,6 +455,19 @@ impl InstalledScope {
         group: &str,
         scope: &str,
     ) -> Result<(), LibraryError> {
+        self.pull_revision(lib, profile, api, owner, (group, scope), None)
+    }
+
+    fn pull_revision(
+        &self,
+        lib: &mut Library,
+        profile: &ServerProfileId,
+        api: &ApiClient,
+        owner: &Owner,
+        binding: (&str, &str),
+        expected: Option<&str>,
+    ) -> Result<(), LibraryError> {
+        let (group, scope) = binding;
         use super::{
             apply::changes,
             snapshot::{Comparison, Snapshot, compare},
@@ -462,6 +502,11 @@ impl InstalledScope {
         let rev = remote["head"]["id"]
             .as_str()
             .ok_or_else(|| invalid("Stream has no cloud revision"))?;
+        if expected.is_some_and(|selected| selected != rev) {
+            return Err(invalid(
+                "Cloud saves changed during resolution. Compare the current versions again.",
+            ));
+        }
         let db = &lib.conn;
         db.execute("INSERT INTO cloud_streams(server,user,app,group_id,format) VALUES (?,?,?,?,?) ON CONFLICT DO NOTHING",params![owner.server.to_string(),owner.user.to_string(),stream.app,group,stream.format])?;
         let id = stream_id(db, owner, &stream)?.ok_or_else(|| invalid("Missing stream"))?;
@@ -521,9 +566,7 @@ impl InstalledScope {
                     Comparison::Equal | Comparison::ApplyCloud
                 )
             {
-                return Err(invalid(
-                    "Local edits must be preserved before applying the cloud head",
-                ));
+                return Err(LibraryError::LocalSaveEdits);
             }
             let explicit: Option<String> = db
                 .query_row(
@@ -841,6 +884,19 @@ impl Library {
             owner,
         };
         self.cloud_play_sync(&mut play, false)?;
+        let conflict: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM cloud_jobs j JOIN cloud_job_generations g USING(stream)
+             JOIN cloud_streams s ON s.id=j.stream JOIN cloud_bindings b ON b.generation=g.generation
+             AND b.server=s.server AND b.user=s.user AND b.group_id=s.group_id
+             WHERE b.profile=? AND b.generation=? AND s.server=? AND s.user=? AND s.app=?
+             AND json_extract(b.plan,'$.enabled') AND j.alternative IS NOT NULL)",
+            params![profile.0, local.generation, server, user, local.app], |row| row.get(0))?;
+        if conflict {
+            return Err(LibraryError::SaveConflict {
+                user,
+                app: local.app,
+            });
+        }
         Ok(Some(play))
     }
 
@@ -920,9 +976,6 @@ impl Library {
                     if recovery {
                         local.pull_head(self, profile, api, owner, &g.group_id, &g.scope_digest)?;
                     }
-                    if !after {
-                        self.resume_cloud_upload(profile, api, owner, &stream)?;
-                    }
                 }
                 if after {
                     let initial:bool=self.conn.query_row("SELECT EXISTS(SELECT 1 FROM cloud_initial WHERE generation=? AND server=? AND user=? AND group_id=?)",params![local.generation,owner.server.to_string(),owner.user.to_string(),g.group_id],|r|r.get(0))?;
@@ -968,6 +1021,14 @@ impl Library {
                     )?;
                 }
                 if let Some(api) = connection {
+                    if let Some(id) = super::state::stream_id(&self.conn, owner, &stream)? {
+                        let conflict:bool=self.conn.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM cloud_jobs WHERE stream=? AND alternative IS NOT NULL)",
+                            [id], |row| row.get(0))?;
+                        if conflict {
+                            return Ok("Conflict");
+                        }
+                    }
                     if matches!(
                         self.resume_cloud_upload(profile, api, owner, &stream)?,
                         Some(crate::api::user_data::Publication::Conflict { .. })
@@ -978,7 +1039,56 @@ impl Library {
                         && api.user_data(owner.server, owner.user)?.head(&stream)?["head"]
                             .is_object()
                     {
-                        local.pull_head(self, profile, api, owner, &g.group_id, &g.scope_digest)?;
+                        match local.pull_head(
+                            self,
+                            profile,
+                            api,
+                            owner,
+                            &g.group_id,
+                            &g.scope_digest,
+                        ) {
+                            Err(LibraryError::LocalSaveEdits) => {
+                                let lease = self.manifest_lifecycle_lock()?;
+                                local.idle(self)?;
+                                local.owns(self, profile, owner, &g, &roots)?;
+                                let snapshot = capture(&g.binding.sources, &roots)?;
+                                std::thread::sleep(Duration::from_millis(500));
+                                if capture(&g.binding.sources, &roots)?.inventory()
+                                    != snapshot.inventory()
+                                {
+                                    return Err(LibraryError::LocalSaveEdits);
+                                }
+                                let id = super::state::stream_id(&self.conn, owner, &stream)?
+                                    .ok_or(LibraryError::LocalSaveEdits)?;
+                                let base: String = self.conn.query_row(
+                                    "SELECT inventory FROM cloud_streams WHERE id=?",
+                                    [id],
+                                    |r| r.get(0),
+                                )?;
+                                if !snapshot
+                                    .deleted_from(&serde_json::from_str::<Vec<_>>(&base)?)
+                                    .is_empty()
+                                {
+                                    return Err(LibraryError::LocalSaveEdits);
+                                }
+                                self.stage_cloud_snapshot(
+                                    profile,
+                                    owner,
+                                    &stream,
+                                    &local.env,
+                                    &g.scope_digest,
+                                    &snapshot,
+                                )?;
+                                drop(lease);
+                                if matches!(
+                                    self.resume_cloud_upload(profile, api, owner, &stream)?,
+                                    Some(crate::api::user_data::Publication::Conflict { .. })
+                                ) {
+                                    return Ok("Conflict");
+                                }
+                            }
+                            other => other?,
+                        }
                     }
                     if !after {
                         self.conn.execute("DELETE FROM cloud_initial WHERE generation=? AND server=? AND user=? AND group_id=?",params![local.generation,owner.server.to_string(),owner.user.to_string(),g.group_id])?;
@@ -1004,11 +1114,10 @@ impl Library {
                 Err(e) => format!("Error · {e}"),
             };
             self.conn.execute("UPDATE cloud_bindings SET last_status=? WHERE profile=? AND generation=? AND server=? AND user=? AND group_id=?",params![state,profile.0,play.generation,owner.server.to_string(),owner.user.to_string(),group])?;
-            if after {
+            if after || matches!(result, Err(LibraryError::LocalSaveEdits)) {
                 result?;
             } else {
-                // An incomplete filesystem transaction blocks Play; a cloud
-                // service outage or a preserved conflict does not.
+                // Incomplete filesystem changes must recover before handing off to the game.
                 self.reject_incomplete_cloud_apply(profile, &play.release)?;
             }
         }
@@ -1079,8 +1188,18 @@ impl Library {
         &self,
         profile: &ServerProfileId,
     ) -> Result<Vec<String>, LibraryError> {
+        Ok(self
+            .cached_cloud_groups(profile)?
+            .into_iter()
+            .map(|(_, status)| status)
+            .collect())
+    }
+    pub fn cached_cloud_groups(
+        &self,
+        profile: &ServerProfileId,
+    ) -> Result<Vec<(String, String)>, LibraryError> {
         let mut query = self.conn.prepare(
-            "SELECT CASE
+            "SELECT i.release_id,CASE
                WHEN j.alternative IS NOT NULL THEN 'Conflict'
                WHEN a.stream IS NOT NULL THEN 'Interrupted restore'
                WHEN j.stream IS NOT NULL THEN 'Upload pending'
@@ -1100,7 +1219,7 @@ impl Library {
              WHERE b.profile=?",
         )?;
         Ok(query
-            .query_map([&profile.0], |row| row.get(0))?
+            .query_map([&profile.0], |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect::<Result<Vec<_>, _>>()?)
     }
 
@@ -1127,12 +1246,18 @@ impl Library {
                     return Err(invalid("Account changed"));
                 }
                 self.require_catalog_entry(profile, "apps", app)?;
-                let mut statement=self.conn.prepare("SELECT b.group_id,b.last_status,EXISTS(SELECT 1 FROM cloud_streams s JOIN cloud_jobs j ON j.stream=s.id JOIN cloud_job_generations g ON g.stream=s.id WHERE g.generation=b.generation AND s.server=b.server AND s.user=b.user AND s.app=i.app_id AND s.group_id=b.group_id) FROM cloud_bindings b JOIN release_installations i ON i.active_generation=b.generation WHERE b.profile=? AND b.server=? AND b.user=? AND i.app_id=?")?;
+                let mut statement=self.conn.prepare("SELECT b.group_id, b.last_status, j.stream IS NOT NULL, j.alternative IS NOT NULL
+                    FROM cloud_bindings b JOIN release_installations i ON i.active_generation=b.generation AND b.profile=i.profile_id
+                    LEFT JOIN cloud_streams s ON s.app=i.app_id AND s.user=b.user AND s.server=b.server
+                        AND s.group_id=b.group_id AND s.format=json_extract(b.plan,'$.binding.formatId')
+                    LEFT JOIN cloud_job_generations g ON g.generation=b.generation AND g.stream=s.id
+                    LEFT JOIN cloud_jobs j ON j.stream=g.stream WHERE b.profile=? AND b.server=? AND b.user=? AND i.app_id=?")?;
                 let groups=statement.query_map(rusqlite::params![profile.0,owner.server.to_string(),user,app],|row|{
                     let group:String=row.get(0)?;
                     let status:String=row.get(1)?;
-                    let pending:bool=row.get(2)?;
-                    Ok(serde_json::json!({"groupId":group,"title":group,"scopeDigest":"","localStatus":if pending && status!="Conflict" {"Offline pending"} else {&status},"pending":pending,"enabled":false,"binding":{"status":"offline","sources":[]},"history":[]}))
+                    let queued:bool=row.get(2)?;
+                    let conflict:bool=row.get(3)?;
+                    Ok(serde_json::json!({"groupId":group,"title":group,"scopeDigest":"","localStatus":if conflict {"Conflict"}else if queued {"Offline pending"} else {&status},"pending":queued && !conflict,"enabled":false,"binding":{"status":"offline","sources":[]},"history":[]}))
                 })?.collect::<Result<Vec<_>,_>>()?;
                 Ok(serde_json::json!({"offline":true,"groups":groups}))
             }
@@ -1259,6 +1384,43 @@ impl Library {
                     format: &g.binding.format_id,
                 };
                 let store = api.user_data(owner.server, owner.user)?;
+                let lease = self.manifest_lifecycle_lock()?;
+                local.idle(self)?;
+                let roots = local.roots(self, profile, &owner, &g)?;
+                local.owns(self, profile, &owner, &g, &roots)?;
+                if let Some(id) = super::state::stream_id(&self.conn, &owner, &stream)? {
+                    let request:Option<(String,Option<String>,Option<String>,bool)>=self.conn.query_row(
+                        "SELECT j.request,j.alternative,g.generation,EXISTS(SELECT 1 FROM cloud_followup f WHERE f.stream=j.stream)
+                         FROM cloud_jobs j LEFT JOIN cloud_job_generations g USING(stream) WHERE j.stream=?",
+                        [id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?))).optional()?;
+                    if let Some((request, alternative, generation, followup)) = request {
+                        let request: crate::api::user_data::Upload =
+                            serde_json::from_str(&request)?;
+                        if alternative.as_deref() != Some(&source)
+                            || generation.as_deref() != Some(&local.generation)
+                            || followup
+                            || capture(&g.binding.sources, &roots)?.inventory() != request.inventory
+                        {
+                            return Err(invalid(
+                                "Local saves changed. Review the pending snapshot before resolving.",
+                            ));
+                        }
+                    }
+                }
+                let key = if let Some(id) = super::state::stream_id(&self.conn, &owner, &stream)? {
+                    self.conn.execute("INSERT INTO cloud_decision_requests VALUES(?,?,?,?,?,?,?)
+                      ON CONFLICT(stream) DO UPDATE SET generation=excluded.generation,scope=excluded.scope,
+                      head=excluded.head,source=excluded.source,action=excluded.action,key=excluded.key
+                      WHERE (generation,scope,head,source,action)!=(excluded.generation,excluded.scope,excluded.head,excluded.source,excluded.action)",
+                      params![id,local.generation,scope,head,source,decision,key])?;
+                    self.conn.query_row(
+                        "SELECT key FROM cloud_decision_requests WHERE stream=?",
+                        [id],
+                        |r| r.get(0),
+                    )?
+                } else {
+                    key
+                };
                 let response = store.decide(
                     &stream,
                     key.parse().map_err(|_| invalid("Invalid decision ID"))?,
@@ -1269,6 +1431,11 @@ impl Library {
                 let selected = response["revisionId"]
                     .as_str()
                     .ok_or_else(|| invalid("Decision returned no revision"))?;
+                if store.head(&stream)?["head"]["id"] != selected {
+                    return Err(invalid(
+                        "The cloud saves have changed. Compare the current versions again.",
+                    ));
+                }
                 let selected_inventory: Vec<crate::api::user_data::Entry> = serde_json::from_value(
                     store.revision(&stream, selected)?["inventory"].clone(),
                 )?;
@@ -1306,7 +1473,31 @@ impl Library {
                     }
                 }
                 tx.commit()?;
-                local.pull_head(self, profile, api, &owner, &group, &scope)?;
+                drop(lease);
+                local.pull_revision(
+                    self,
+                    profile,
+                    api,
+                    &owner,
+                    (&group, &scope),
+                    Some(selected),
+                )?;
+                let _lease = self.manifest_lifecycle_lock()?;
+                local.idle(self)?;
+                if store.head(&stream)?["head"]["id"] != selected
+                    || capture(&g.binding.sources, &roots)?.inventory() != selected_inventory
+                {
+                    return Err(invalid(
+                        "Saves changed during resolution. Review the current versions.",
+                    ));
+                }
+                if let Some(id) = super::state::stream_id(&self.conn, &owner, &stream)? {
+                    self.conn.execute(
+                        "DELETE FROM cloud_decision_requests WHERE stream=? AND key=?",
+                        params![id, key],
+                    )?;
+                }
+                self.conn.execute("UPDATE cloud_bindings SET last_status='Synced' WHERE profile=? AND generation=? AND server=? AND user=? AND group_id=? AND digest=?",params![profile.0,local.generation,owner.server.to_string(),user,group,scope])?;
             }
         }
         let mut plans = local.declaration(api, &owner)?;
@@ -1353,8 +1544,40 @@ impl Library {
                 if g.enabled && pending.as_ref().is_some_and(Option::is_some) {
                     plan["localStatus"] = json!("Conflict");
                 }
-                plan["pending"] = json!(pending.is_some());
+                plan["pending"] = json!(matches!(pending, Some(None)));
                 plan["alternative"] = json!(pending.flatten());
+                if available
+                    && let (Some(source), Some(head)) =
+                        (plan["alternative"].as_str(), plan["head"]["id"].as_str())
+                {
+                    let entries=|revision:&str| -> Result<Vec<crate::api::user_data::Entry>,LibraryError>{
+                        Ok(serde_json::from_value(store.revision(&stream,revision)?["inventory"].clone())?)
+                    };
+                    let local_entries = entries(source)?;
+                    let remote_entries = entries(head)?;
+                    let keys = local_entries
+                        .iter()
+                        .chain(&remote_entries)
+                        .filter(|e| !local_entries.contains(e) || !remote_entries.contains(e))
+                        .map(|e| e.name.key.as_str())
+                        .collect::<std::collections::BTreeSet<_>>();
+                    let writer = &plan["head"]["deviceId"];
+                    let origin = plan["history"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .find(|r| r["id"] == source);
+                    let same_device = writer
+                        .as_str()
+                        .zip(origin.and_then(|r| r["deviceId"].as_str()))
+                        .map(|(a, b)| a == b);
+                    plan["cloudSource"] = json!(same_device.map(|same| if same {
+                        "This device"
+                    } else {
+                        "Another device"
+                    }));
+                    plan["differences"] = json!(keys);
+                }
             }
         }
         owner.check(self, profile)?;
