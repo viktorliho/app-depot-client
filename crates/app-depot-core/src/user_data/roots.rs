@@ -69,6 +69,39 @@ fn guest_registry_path(registry: &str, name: &str) -> Result<PathBuf, LibraryErr
     }
     result.ok_or_else(|| invalid("Wine prefix has no resolved shell folder"))
 }
+#[cfg(windows)]
+fn saved_games() -> Result<PathBuf, LibraryError> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::{
+        System::Com::CoTaskMemFree,
+        UI::Shell::{FOLDERID_SavedGames, KF_FLAG_DONT_VERIFY, SHGetKnownFolderPath},
+    };
+    let mut path = std::ptr::null_mut();
+    // SAFETY: the API allocates a NUL-terminated UTF-16 string with the
+    // COM allocator. The current user's registered folder is requested.
+    unsafe {
+        let hr = SHGetKnownFolderPath(
+            &FOLDERID_SavedGames,
+            KF_FLAG_DONT_VERIFY as u32,
+            std::ptr::null_mut(),
+            &mut path,
+        );
+        let result = if hr < 0 || path.is_null() {
+            Err(invalid("Windows Saved Games unavailable"))
+        } else {
+            let mut len = 0;
+            while *path.add(len) != 0 {
+                len += 1;
+            }
+            Ok(PathBuf::from(std::ffi::OsString::from_wide(
+                std::slice::from_raw_parts(path, len),
+            )))
+        };
+        CoTaskMemFree(path.cast());
+        result
+    }
+}
+
 pub(super) fn resolve(
     sources: &[Source],
     mode: &str,
@@ -114,14 +147,16 @@ pub(super) fn resolve(
                 }
                 .to_owned()
             }
-            ("observed", "winDocuments" | "winLocalAppData" | "winRoamingAppData")
-                if windows && src.path.contains('/') =>
-            {
+            (
+                "observed",
+                "winDocuments" | "winLocalAppData" | "winRoamingAppData" | "winSavedGames",
+            ) if windows && src.path.contains('/') => {
                 #[cfg(target_os = "linux")]
                 {
                     let name = match src.root.as_str() {
                         "winDocuments" => "Personal",
                         "winLocalAppData" => "Local AppData",
+                        "winSavedGames" => "{4C5C32FF-BB9D-43B0-B5B4-2D72E54EAAA4}",
                         _ => "AppData",
                     };
                     guest_folder(
@@ -136,6 +171,7 @@ pub(super) fn resolve(
                             .and_then(|d| d.document_dir().map(Path::to_owned))
                             .ok_or_else(|| invalid("Windows Documents unavailable"))?,
                         "winLocalAppData" => home.data_local_dir().to_owned(),
+                        "winSavedGames" => saved_games()?,
                         _ => home.data_dir().to_owned(),
                     }
                 }
@@ -173,6 +209,78 @@ pub(super) fn resolve(
 mod tests {
     use super::*;
     #[test]
+    fn saved_games_uses_registered_folder_and_rejects_unsafe_paths() {
+        let folder = "{4C5C32FF-BB9D-43B0-B5B4-2D72E54EAAA4}";
+        let registry = r#"[Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Shell Folders] 178
+"{4C5C32FF-BB9D-43B0-B5B4-2D72E54EAAA4}"="C:\\users\\other-user\\Custom Saves"
+"#;
+        assert_eq!(
+            guest_registry_path(registry, folder).unwrap(),
+            Path::new("users/other-user/Custom Saves")
+        );
+        for bad in [
+            registry.replace("C:", "Z:"),
+            registry.replace("other-user", ".."),
+            registry.replace("other-user", "%USERNAME%"),
+            registry.replace(folder, "Personal"),
+            registry.replace("C:", "relative"),
+        ] {
+            assert!(guest_registry_path(&bad, folder).is_err());
+        }
+        let prefix = tempfile::tempdir().unwrap();
+        std::fs::write(prefix.path().join("user.reg"), registry).unwrap();
+        let sources: Vec<Source> = serde_json::from_value(serde_json::json!([{
+            "id":"saves","root":"winSavedGames","path":"Nightdive Studios/DOOM/saves",
+            "type":"directory","depth":0,"include":["*.sav"],"exclude":[]
+        }]))
+        .unwrap();
+        let roots = resolve(
+            &sources,
+            "observed",
+            "windows/x86_64",
+            prefix.path(),
+            prefix.path(),
+            Some(prefix.path()),
+        )
+        .unwrap();
+        assert_eq!(
+            roots["winSavedGames"],
+            prefix.path().join("drive_c/users/other-user/Custom Saves")
+        );
+        let save = roots["winSavedGames"].join("Nightdive Studios/DOOM/saves");
+        std::fs::create_dir_all(&save).unwrap();
+        std::fs::write(save.join("quick.sav"), b"synthetic save").unwrap();
+        std::fs::write(save.join("log.txt"), b"excluded").unwrap();
+        let inventory = super::super::capture::capture(&sources, &roots)
+            .unwrap()
+            .inventory();
+        assert_eq!(inventory.len(), 1);
+        assert_eq!(inventory[0].name.key, "quick.sav");
+        // Unsupported roots must not become empty inventories (including on
+        // older clients when the server introduces another portable root).
+        let mut unsupported: Vec<Source> =
+            serde_json::from_value(serde_json::to_value(&sources).unwrap()).unwrap();
+        unsupported[0].root = "winFutureFolder".into();
+        assert!(
+            resolve(
+                &unsupported,
+                "observed",
+                "windows/x86_64",
+                prefix.path(),
+                prefix.path(),
+                Some(prefix.path())
+            )
+            .is_err()
+        );
+        std::os::unix::fs::symlink(save.join("quick.sav"), save.join("copy.sav")).unwrap();
+        assert!(super::super::capture::capture(&sources, &roots).is_err());
+        assert_eq!(
+            std::fs::read(save.join("quick.sav")).unwrap(),
+            b"synthetic save"
+        );
+    }
+
+    #[test]
     fn windows_guest_uses_registry_value_and_rejects_host_drive() {
         let prefix = r#"[Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Shell Folders] 178
 "Personal"="C:\\users\\steamuser\\My Documents"
@@ -183,5 +291,22 @@ mod tests {
         );
         assert!(guest_registry_path(&prefix.replace("C:", "Z:"), "Personal").is_err());
         assert!(guest_registry_path(&prefix.replace("users", ".."), "Personal").is_err());
+    }
+}
+
+#[cfg(all(windows, test))]
+mod windows_tests {
+    #[test]
+    fn saved_games_resolves_registered_current_user_folder() {
+        let known = super::saved_games().unwrap();
+        assert!(known.is_absolute());
+        let sources: Vec<super::Source> = serde_json::from_value(serde_json::json!([{
+            "id":"saves","root":"winSavedGames","path":"Nightdive Studios/DOOM/saves",
+            "type":"directory","depth":0,"include":["*.sav"],"exclude":[]
+        }]))
+        .unwrap();
+        let roots =
+            super::resolve(&sources, "observed", "windows/x86_64", &known, &known, None).unwrap();
+        assert_eq!(roots["winSavedGames"], known);
     }
 }
