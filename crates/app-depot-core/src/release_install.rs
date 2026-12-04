@@ -1866,6 +1866,168 @@ mod tests {
         NativeSecrets.delete(&secret).unwrap();
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn cloud_fixture_launcher() {
+        if !std::path::Path::new("Save/fixture.sav").is_file()
+            || std::env::var_os("DEPOT_FIXTURE_DESCENDANT").is_none()
+        {
+            return;
+        }
+        assert_eq!(fs::read("Save/fixture.sav").unwrap(), b"original");
+        // The launcher deliberately exits before the synthetic game writes its checkpoint.
+        #[allow(clippy::zombie_processes)]
+        let _game = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "release_install::tests::cloud_fixture_delayed_writer",
+            ])
+            .spawn()
+            .unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cloud_fixture_delayed_writer() {
+        if std::env::var_os("DEPOT_FIXTURE_DESCENDANT").is_some()
+            && std::path::Path::new("Save/fixture.sav").is_file()
+        {
+            std::thread::sleep(std::time::Duration::from_millis(700));
+            fs::write("Save/fixture.sav", b"descendant checkpoint").unwrap();
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires a disposable loopback Server, device session, and matching Windows CLI"]
+    fn windows_catalog_enrollment_and_session_upload() {
+        use crate::secrets::{NativeSecrets, SecretStore};
+        use crate::user_data::installed::CloudAction;
+        let setting = |key: &str| std::env::var(format!("APP_DEPOT_TEST_CLOUD_{key}")).unwrap();
+        let origin = setting("ORIGIN");
+        assert_eq!(
+            url::Url::parse(&origin).unwrap().host_str(),
+            Some("127.0.0.1")
+        );
+        let (app, release, server, user) = (
+            setting("APP"),
+            setting("RELEASE"),
+            setting("SERVER"),
+            setting("USER"),
+        );
+        let token = setting("SESSION");
+        let reference = NativeSecrets.put(&token).unwrap();
+        let mut first_head = None;
+        for sender in [true, false] {
+            let temp = tempfile::tempdir().unwrap();
+            let paths = LibraryPaths {
+                metadata: temp.path().join("meta"),
+                content: temp.path().join("content"),
+            };
+            let mut lib = Library::open(paths.clone()).unwrap();
+            let profile = lib
+                .add_profile("Windows test fixture", &origin, false)
+                .unwrap()
+                .id;
+            lib.pin_server(&profile, &server).unwrap();
+            lib.set_credential_ref(&profile, Some(&reference)).unwrap();
+            let connect = |lib: &Library| {
+                lib.profile(&profile)
+                    .unwrap()
+                    .connect(Some(token.clone()), false)
+                    .unwrap()
+            };
+            lib.sync(&profile, &connect(&lib)).unwrap();
+            let api = connect(&lib);
+            let binary = source(
+                &lib,
+                &profile,
+                &release,
+                &fs::read(std::env::current_exe().unwrap()).unwrap(),
+                false,
+            );
+            let plan = json!({"version":1,"appId":app,"releaseId":release,"revisionId":id(),"platform":"windows/x86_64","selections":{},"unresolved":[],"files":{"fixture.exe":binary},"directories":["Save"],"prerequisites":[],"launch":{"method":"NativePortableV1","associationId":binary["associationId"],"entryPointId":"run","revisionId":id(),"path":"fixture.exe","workingDirectory":"","arguments":["--exact","release_install::tests::cloud_fixture_launcher"]}});
+            let plan_id = save(&lib, &profile, &plan);
+            let install = lib.install_saved_plan(&profile, &plan_id, None).unwrap();
+            let slot = install.generations[0].path.join("Save/fixture.sav");
+            if sender {
+                fs::write(&slot, b"original").unwrap();
+                lib.sync(&profile, &api).unwrap();
+                assert_eq!(
+                    lib.conn
+                        .query_row("select count(*) from cloud_bindings", [], |row| row
+                            .get::<_, usize>(0))
+                        .unwrap(),
+                    0
+                );
+                let ready = std::path::PathBuf::from(setting("READY"));
+                fs::write(&ready, paths.metadata.to_str().unwrap()).unwrap();
+                let start = std::time::Instant::now();
+                while ready.exists() {
+                    assert!(
+                        start.elapsed().as_secs() < 120,
+                        "fixture approval timed out"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+            }
+            lib.sync(&profile, &api).unwrap();
+            lib.sync(&profile, &api).unwrap();
+            let inspect = |lib: &mut Library| {
+                lib.cloud_panel(&profile, &api, &user, &app, CloudAction::Inspect)
+                    .unwrap()
+            };
+            let panel = inspect(&mut lib);
+            let group = &panel["groups"][0];
+            assert_eq!(group["history"].as_array().unwrap().len(), 1);
+            assert_eq!(fs::read(&slot).unwrap(), b"original");
+            if sender {
+                first_head = Some(group["head"]["id"].clone());
+                continue;
+            }
+            assert_eq!(Some(&group["head"]["id"]), first_head.as_ref());
+            let child = std::process::Command::new(setting("CLI"))
+                .env("DEPOT_FIXTURE_DESCENDANT", "1")
+                .arg("--library-data")
+                .arg(paths.metadata)
+                .arg("--library-content")
+                .arg(paths.content)
+                .args([
+                    "--allow-insecure-http",
+                    "--profile",
+                    &profile.0,
+                    "launch",
+                    "play",
+                    &release,
+                    binary["associationId"].as_str().unwrap(),
+                    "run",
+                ])
+                .status()
+                .unwrap();
+            assert!(child.success());
+            assert_eq!(fs::read(&slot).unwrap(), b"descendant checkpoint");
+            let panel = inspect(&mut lib);
+            let group = &panel["groups"][0];
+            assert_eq!(group["history"].as_array().unwrap().len(), 2);
+            let store = api
+                .user_data(server.parse().unwrap(), user.parse().unwrap())
+                .unwrap();
+            let stream = crate::api::user_data::Stream {
+                app: &app,
+                group: "progress",
+                format: "slots-v1",
+            };
+            let head = group["head"]["id"].as_str().unwrap();
+            let revision = store.revision(&stream, head).unwrap();
+            let entry = serde_json::from_value(revision["inventory"][0].clone()).unwrap();
+            assert_eq!(
+                store.content(&stream, head, 0, &entry).unwrap(),
+                b"descendant checkpoint"
+            );
+        }
+        NativeSecrets.delete(&reference).unwrap();
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     #[ignore = "requires installed Proton and its Windows cmd.exe fixture"]

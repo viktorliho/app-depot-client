@@ -3346,16 +3346,20 @@ impl eframe::App for Desktop {
             self.updater.poll();
             self.updater.periodic(ctx);
         }
-        if let Some(id) = self.selected_job.clone()
-            && self.last_tree_details_refresh.elapsed() >= Duration::from_secs(1)
+        if let Some(id) = self.selected_job.as_ref()
             && self
                 .snapshot
                 .jobs
                 .iter()
-                .any(|job| job.id == id && job.state == "Downloading")
+                .any(|job| &job.id == id && job.state == "Downloading")
         {
-            self.send(Command::TreeFiles(id));
-            self.last_tree_details_refresh = Instant::now();
+            if self.last_tree_details_refresh.elapsed() >= Duration::from_secs(1) {
+                self.send(Command::TreeFiles(id.clone()));
+                self.last_tree_details_refresh = Instant::now();
+            }
+            ctx.request_repaint_after(
+                Duration::from_secs(1).saturating_sub(self.last_tree_details_refresh.elapsed()),
+            );
         }
         let focused = ctx.input(|i| i.viewport().focused.unwrap_or(false));
         if focused && !self.last_focus && self.last_activation.elapsed() > Duration::from_secs(600)
@@ -3378,7 +3382,6 @@ impl eframe::App for Desktop {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.confirmation = Some(Confirmation::Exit);
         }
-        ctx.request_repaint_after(Duration::from_secs(1));
     }
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let p = design::palette(ui);
@@ -3440,9 +3443,13 @@ impl eframe::App for Desktop {
 impl Desktop {
     fn content(&mut self, ui: &mut egui::Ui) {
         if let Some((message, error, at)) = self.message.clone() {
-            if !error && at.elapsed() > Duration::from_secs(8) {
+            if !error && at.elapsed() >= Duration::from_secs(8) {
                 self.message = None;
             } else {
+                if !error {
+                    ui.ctx()
+                        .request_repaint_after(Duration::from_secs(8).saturating_sub(at.elapsed()));
+                }
                 egui::Frame::new()
                     .fill(if error {
                         Color32::from_rgb(80, 36, 36)

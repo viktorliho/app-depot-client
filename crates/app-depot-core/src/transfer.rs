@@ -42,7 +42,7 @@ pub enum TransferPhase {
     SavingVerifiedContent,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DownloadJob {
     pub id: String,

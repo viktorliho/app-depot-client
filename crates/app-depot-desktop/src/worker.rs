@@ -649,17 +649,36 @@ fn send(tx: &Sender<Event>, ctx: &egui::Context, event: Event) {
     }
 }
 
+#[derive(PartialEq, Eq, Clone)]
+struct QueueView {
+    profile: ServerProfileId,
+    jobs: Vec<DownloadJob>,
+    installs: Vec<InstallRequest>,
+}
+
 fn send_jobs(
     lib: &Library,
     profile: &ServerProfileId,
-    with_context: bool,
+    previous: Option<&mut Option<QueueView>>,
     tx: &Sender<Event>,
     ctx: &egui::Context,
 ) -> Result<(), String> {
     let jobs = lib.visible_jobs(profile).map_err(|e| e.to_string())?;
-    let context = if with_context {
+    let installs = lib.install_requests(profile).map_err(|e| e.to_string())?;
+    let view = QueueView {
+        profile: profile.clone(),
+        jobs,
+        installs,
+    };
+    let context = if let Some(previous) = previous {
+        if previous.as_ref() == Some(&view) {
+            return Ok(());
+        }
+        *previous = Some(view.clone());
+        None
+    } else {
         let mut context = HashMap::new();
-        for job in &jobs {
+        for job in &view.jobs {
             if let Some(value) = lib
                 .display_context_for_association(&job.profile_id, &job.association_id)
                 .map_err(|e| e.to_string())?
@@ -668,16 +687,14 @@ fn send_jobs(
             }
         }
         Some(context)
-    } else {
-        None
     };
     send(
         tx,
         ctx,
         Event::Jobs {
-            installs: lib.install_requests(profile).map_err(|e| e.to_string())?,
-            profile: profile.clone(),
-            jobs,
+            installs: view.installs,
+            profile: view.profile,
+            jobs: view.jobs,
             context,
         },
     );
@@ -1247,7 +1264,7 @@ fn operation(
         Command::RemoveFailedDownload(id) => {
             lib.remove_failed_download(&id).map_err(|e| e.to_string())?;
             if let Some(profile) = selected.as_ref() {
-                send_jobs(lib, profile, true, tx, ctx)?;
+                send_jobs(lib, profile, None, tx, ctx)?;
             }
             return Ok(false);
         }
@@ -1580,7 +1597,7 @@ fn operation(
     }
     if jobs_only {
         if let Some(profile) = selected.as_ref() {
-            send_jobs(lib, profile, true, tx, ctx)?;
+            send_jobs(lib, profile, None, tx, ctx)?;
         }
         Ok(false)
     } else {
@@ -1867,6 +1884,7 @@ fn run(
     let mut pending_connect: Option<u64> = None;
     let mut active_download: Option<String> = None;
     let mut next_download_try = Instant::now();
+    let mut previous_queue = None;
     let mut next_manifest_poll = Instant::now();
     if let Ok(value) = snapshot(&lib, None) {
         send(&tx, &ctx, Event::Snapshot(Box::new(value)));
@@ -2140,7 +2158,11 @@ fn run(
                 Err(error) => send(&tx, &ctx, Event::Error(error.to_string())),
             }
         }
-        match rx.recv_timeout(Duration::from_millis(250)) {
+        let command = rx.recv_timeout(Duration::from_millis(250));
+        if command.is_ok() {
+            previous_queue = None;
+        }
+        match command {
             Ok(Command::Connect {
                 existing,
                 name,
@@ -2335,7 +2357,7 @@ fn run(
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 if let Some(id) = selected.as_ref() {
-                    let _ = send_jobs(&lib, id, false, &tx, &ctx);
+                    let _ = send_jobs(&lib, id, Some(&mut previous_queue), &tx, &ctx);
                 }
                 if let Some(id) = selected.as_ref() {
                     schedule_sync(
@@ -2459,6 +2481,37 @@ fn connection_guidance(error: &app_depot_core::api::ApiError) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn idle_queue_poll_does_not_wake_the_desktop() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut lib = Library::open(LibraryPaths {
+            metadata: temp.path().join("meta"),
+            content: temp.path().join("content"),
+        })
+        .unwrap();
+        let a = lib
+            .add_profile("A", "http://localhost:1", false)
+            .unwrap()
+            .id;
+        let b = lib
+            .add_profile("B", "http://localhost:2", false)
+            .unwrap()
+            .id;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = egui::Context::default();
+        let mut previous = None;
+        for profile in [&a, &a, &b, &b] {
+            send_jobs(&lib, profile, Some(&mut previous), &tx, &ctx).unwrap();
+        }
+        let profiles: Vec<_> = rx
+            .try_iter()
+            .map(|e| match e {
+                Event::Jobs { profile, .. } => profile,
+                _ => panic!("unexpected background event"),
+            })
+            .collect();
+        assert_eq!(profiles, [a, b]);
+    }
     #[test]
     fn standard_desktop_worker_flow_with_mock_prerequisites() {
         use rusqlite::{Connection, params};

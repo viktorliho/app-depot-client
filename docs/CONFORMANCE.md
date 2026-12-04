@@ -141,3 +141,7 @@ disposable SQLite/CAS fixture exercises the worker's pinned-plan confirmation,
 prerequisite failure with a previous generation intact, explicit retry using a
 mock executor, optional decline, activation, verification, uninstall and
 reinstall. Native prerequisite binaries are not executed by Desktop tests.
+
+## Native Windows cloud enrollment and session completion
+
+The ignored Core test `windows_catalog_enrollment_and_session_upload` uses two temporary native installations and the Windows CLI built from the same checkout. Run it in a Windows logon session with Credential Manager available. Configure a disposable loopback Server and an empty account stream. Supply `APP_DEPOT_TEST_CLOUD_` variables `ORIGIN`, `SERVER`, `USER`, `APP`, `RELEASE`, `SESSION`, `CLI` and `READY`. The last variable names a new marker file in the fixture workspace. The Windows-targeted release must have a recommended progress group named `progress`, format `slots-v1`, with a candidate native Windows binding selecting `*.sav` at depth zero beneath the installation's `Save` directory. When the marker appears, approve the binding on the disposable Server and remove the marker. The test checks first upload and restore during catalog refresh, compares the two heads after repeated refresh, and launches a synthetic process that exits before its child writes a checkpoint. It verifies the uploaded descendant bytes through the private revision API. The separate checkpoint exchange in `scripts/test-cloud-saves.py` exercises Windows known folders and Proton and Wine prefix layouts.

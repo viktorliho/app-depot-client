@@ -35,7 +35,7 @@ CREATE VIEW IF NOT EXISTS eligible_queue AS
  UNION ALL SELECT CAST(r.id AS TEXT),1,r.state='Installing',-r.rank FROM install_requests r JOIN profiles p ON p.id=r.profile_id
  JOIN catalog_identity i USING(profile_id,server_id,principal) WHERE p.archived=0 AND r.state IN ('Queued','Installing');";
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstallReview {
     pub prepare_only: bool,
     pub plan: String,
@@ -47,7 +47,7 @@ pub struct InstallReview {
     pub runtime: Option<PathBuf>,
     pub remember_release: bool,
 }
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct InstallRequest {
     pub id: i64,
     pub profile: ServerProfileId,

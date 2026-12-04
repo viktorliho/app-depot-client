@@ -623,12 +623,15 @@ impl Updater {
     }
     pub fn periodic(&mut self, ctx: &egui::Context) {
         if self.check_automatically()
-            && self
-                .last_check
-                .is_some_and(|at| at.elapsed() >= CHECK_INTERVAL)
-            && !self.busy
+            && self.can_check()
+            && let Some(at) = self.last_check
         {
-            self.check(ctx);
+            let remaining = CHECK_INTERVAL.saturating_sub(at.elapsed());
+            if remaining.is_zero() {
+                self.check(ctx);
+            } else {
+                ctx.request_repaint_after(remaining);
+            }
         }
     }
     pub fn poll(&mut self) {
