@@ -406,7 +406,6 @@ impl Library {
         // Windows install and recovery use this same lock to serialize filesystem/SQLite changes.
         let _lock = self.lock_download_slot()?;
         self.reject_incomplete_cloud_apply(profile, release)?;
-        self.conn.execute("DELETE FROM cloud_fresh_generations WHERE generation=(SELECT active_generation FROM release_installations WHERE profile_id=? AND release_id=?)",rusqlite::params![profile.0,release])?;
         if self.release_installation(profile, release)?.is_some() {
             return self.play_generation(profile, release, association, entry, revision);
         }

@@ -48,7 +48,7 @@ export function CloudSaves({request}:{request:(action:CloudAction)=>Promise<Clou
         {data?.administrativelyEnabled!==false&&data?.personalAppEnabled!==false&&g.binding.status==='approved'&&<PanelSectionRow><ButtonItem disabled={busy} onClick={()=>confirm(g.enabled?'Disable Cloud Saves':'Enable Cloud Saves',sources,{...target,action:g.enabled?'disable':'enable'})}>{g.enabled?'Disable':'Review and enable'}</ButtonItem></PanelSectionRow>}
         {!data?.offline&&data?.administrativelyEnabled!==false&&data?.personalAppEnabled!==false&&g.enabled&&<>
           {g.pending&&<PanelSectionRow><ButtonItem disabled={busy} onClick={()=>void run({...target,action:'retry'})}>Retry pending upload</ButtonItem></PanelSectionRow>}
-          <PanelSectionRow><ButtonItem disabled={busy} onClick={()=>confirm('Import local data into this account?',sources,{...target,action:'import'})}>{g.localStatus==='Review required'?'Review local ownership and import':'Import local saves'}</ButtonItem></PanelSectionRow>
+          {g.localStatus==='Review required'&&<PanelSectionRow><ButtonItem disabled={busy} onClick={()=>confirm('Import local data into this account?',sources,{...target,action:'import'})}>Review local ownership and import</ButtonItem></PanelSectionRow>}
           {g.head&&<PanelSectionRow><ButtonItem disabled={busy} onClick={()=>confirm('Apply current cloud revision?',sources,{...target,action:'pull'})}>Apply cloud saves</ButtonItem></PanelSectionRow>}
           {g.history.map(r=><React.Fragment key={r.id}>
             <PanelSectionRow>{new Date(r.createdAt*1000).toLocaleString()}{r.conflict?' · Conflict':''}</PanelSectionRow>

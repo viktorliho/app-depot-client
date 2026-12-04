@@ -317,7 +317,6 @@ mod coordinator {
             tx.execute("INSERT OR IGNORE INTO release_installations(id,profile_id,app_id,release_id) VALUES (?1,?2,?3,?4)",params![install_id,profile.0,plan.app_id,plan.release_id])?;
             if pending.is_none() {
                 tx.execute("INSERT INTO installation_generations(id,installation_id,plan_id,state) VALUES (?1,?2,?3,'Preparing')",params![id,install_id,plan_id])?;
-                tx.execute("INSERT INTO cloud_fresh_generations SELECT ?,profile_id,server_id,principal FROM catalog_identity WHERE profile_id=? AND server_id IS NOT NULL AND principal IS NOT NULL AND principal!='guest'",params![id,profile.0])?;
             }
             tx.execute("UPDATE installation_generations SET last_error=NULL WHERE id=?1 AND state='Preparing'", [&id])?;
             for (association, artifact) in &retained {
@@ -1465,8 +1464,16 @@ mod tests {
             false,
         );
         let seed = source(&lib, &profile, &release, &slot, false);
-        let plan = json!({"version":1,"appId":app,"releaseId":release,"revisionId":id(),"platform":"linux/x86_64","selections":{},"unresolved":[],"files":{"fixture":binary,"slot.input":seed},"directories":["Save"],"prerequisites":[],"launch":{"method":"NativePortableV1","associationId":binary["associationId"],"entryPointId":"run","revisionId":id(),"path":"fixture","workingDirectory":"","arguments":["slot.input","Save/Save5.usa"]}});
+        let mut plan = json!({"version":1,"appId":app,"releaseId":release,"revisionId":id(),"platform":"linux/x86_64","selections":{},"unresolved":[],"files":{"fixture":binary,"slot.input":seed},"directories":["Save"],"prerequisites":[],"launch":{"method":"NativePortableV1","associationId":binary["associationId"],"entryPointId":"run","revisionId":id(),"path":"fixture","workingDirectory":"","arguments":["slot.input","Save/Save5.usa"]}});
+        let proton = env("DIRECTION").starts_with("proton-");
+        if proton {
+            plan["platform"] = json!("windows/x86_64");
+        }
         let plan_id = save(&lib, &profile, &plan);
+        if proton {
+            lib.bind_application_runtime(&profile, &plan_id, std::path::Path::new(&env("PROTON")))
+                .unwrap();
+        }
         let installation = lib.install_saved_plan(&profile, &plan_id, None).unwrap();
         let generation = installation.active_generation.unwrap();
         let payload = &installation.generations[0].path;
@@ -1474,35 +1481,147 @@ mod tests {
             .user_data(server.parse().unwrap(), user.parse().unwrap())
             .unwrap()
             .policy_v1;
+        if proton {
+            let prefix = lib
+                .application_runtime(&profile, &app)
+                .unwrap()
+                .data
+                .join("pfx");
+            let docs = prefix.join("drive_c/users/player/Documents");
+            fs::create_dir_all(docs.join("My Games/Fixture/Saves")).unwrap();
+            fs::create_dir(prefix.join("dosdevices")).unwrap();
+            std::os::unix::fs::symlink("../drive_c", prefix.join("dosdevices/c:")).unwrap();
+            fs::write(
+                prefix.join("user.reg"),
+                r#"[Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Shell Folders]
+"Personal"="C:\\users\\player\\Documents"
+"#,
+            )
+            .unwrap();
+            let file = docs.join("My Games/Fixture/Saves/slot1.osg");
+            let direction = env("DIRECTION");
+            if direction != "proton-empty" {
+                fs::write(
+                    &file,
+                    if direction == "proton-divergent" {
+                        b"independent checkpoint".as_slice()
+                    } else {
+                        &slot
+                    },
+                )
+                .unwrap();
+            }
+            if direction == "proton-unresolved" {
+                fs::remove_file(prefix.join("user.reg")).unwrap();
+                lib.sync(&profile, &api).unwrap();
+                let inspect = lib
+                    .cloud_panel(&profile, &api, &user, &app, CloudAction::Inspect)
+                    .unwrap();
+                assert_eq!(inspect["groups"][0]["history"].as_array().unwrap().len(), 1);
+                assert_eq!(
+                    lib.conn
+                        .query_row("SELECT count(*) FROM cloud_jobs", [], |r| r
+                            .get::<_, usize>(0))
+                        .unwrap(),
+                    0
+                );
+                NativeSecrets.delete(&secret).unwrap();
+                return;
+            }
+            if direction == "proton-first" {
+                lib.sync(&profile, &api).unwrap();
+                assert_eq!(
+                    lib.conn
+                        .query_row("SELECT count(*) FROM cloud_bindings", [], |r| r
+                            .get::<_, usize>(0))
+                        .unwrap(),
+                    0
+                );
+                let signal = std::path::PathBuf::from(env("READY"));
+                fs::write(&signal, b"ready").unwrap();
+                let start = std::time::Instant::now();
+                while signal.exists() {
+                    assert!(start.elapsed().as_secs() < 45);
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            }
+            lib.sync(&profile, &api).unwrap();
+            lib.sync(&profile, &api).unwrap();
+            let inspect = lib
+                .cloud_panel(&profile, &api, &user, &app, CloudAction::Inspect)
+                .unwrap();
+            let g = &inspect["groups"][0];
+            let original = g["head"]["id"].as_str().unwrap();
+            if direction == "proton-divergent" {
+                assert_eq!(g["localStatus"], "Conflict");
+                assert_eq!(g["history"].as_array().unwrap().len(), 2);
+                let decide = |head: &str, source: &str, decision: &str| CloudAction::Decide {
+                    group: g["groupId"].as_str().unwrap().into(),
+                    scope: g["scopeDigest"].as_str().unwrap().into(),
+                    head: head.into(),
+                    source: source.into(),
+                    decision: decision.into(),
+                    key: id(),
+                };
+                let chosen = lib
+                    .cloud_panel(
+                        &profile,
+                        &api,
+                        &user,
+                        &app,
+                        decide(
+                            original,
+                            g["alternative"].as_str().unwrap(),
+                            "useAlternative",
+                        ),
+                    )
+                    .unwrap();
+                assert_eq!(fs::read(&file).unwrap(), b"independent checkpoint");
+                let new = chosen["groups"][0]["head"]["id"].as_str().unwrap();
+                lib.cloud_panel(
+                    &profile,
+                    &api,
+                    &user,
+                    &app,
+                    decide(new, original, "restore"),
+                )
+                .unwrap();
+            } else {
+                assert_eq!(g["history"].as_array().unwrap().len(), 1);
+            }
+            assert_eq!(fs::read(file).unwrap(), slot);
+            assert_eq!(
+                lib.release_installation(&profile, &release)
+                    .unwrap()
+                    .unwrap()
+                    .active_generation
+                    .as_deref(),
+                Some(generation.as_str())
+            );
+            NativeSecrets.delete(&secret).unwrap();
+            return;
+        }
         let report = lib
             .cloud_panel(&profile, &api, &user, &app, CloudAction::Inspect)
             .unwrap();
         if env("DIRECTION") == "recover" {
             // An installed generation already contains gameplay when its first
-            // applicable declaration arrives. Review ownership, preserving the
+            // applicable declaration arrives. Refresh alone preserves the
             // generation, preference and local bytes throughout the import.
             assert!(defaults);
             assert_eq!(report["groups"][0]["policyState"], "enabledByDefault");
             let historical = payload.join("Save/Save5.usa");
             fs::write(&historical, &slot).unwrap();
-            lib.conn
-                .execute("DELETE FROM cloud_fresh_generations", [])
-                .unwrap();
+
             lib.sync(&profile, &api).unwrap();
-            assert!(lib.cloud_before_play(&profile, &release).unwrap().is_none());
-            let g = &report["groups"][0];
+            lib.sync(&profile, &api).unwrap();
             let imported = lib
-                .cloud_panel(
-                    &profile,
-                    &api,
-                    &user,
-                    &app,
-                    CloudAction::Import {
-                        group: g["groupId"].as_str().unwrap().into(),
-                        scope: g["scopeDigest"].as_str().unwrap().into(),
-                    },
-                )
+                .cloud_panel(&profile, &api, &user, &app, CloudAction::Inspect)
                 .unwrap();
+            assert_eq!(
+                imported["groups"][0]["history"].as_array().unwrap().len(),
+                1
+            );
             let g = &imported["groups"][0];
             assert_eq!(g["policyState"], "enabledByDefault");
             let store = api
@@ -1559,12 +1678,6 @@ mod tests {
                 .unwrap()
                 .app_policy(&app, true)
                 .unwrap();
-            // An unowned historical slot or an overlapping foreign claim blocks
-            // implicit adoption even in an otherwise new installation.
-            let historical = payload.join("Save/Save8.usa");
-            fs::write(&historical, b"historical").unwrap();
-            assert!(lib.cloud_before_play(&profile, &release).unwrap().is_none());
-            fs::remove_file(historical).unwrap();
             let foreign = uuid::Uuid::new_v4().to_string();
             lib.conn
                 .execute(
@@ -1582,10 +1695,6 @@ mod tests {
                 .execute("DELETE FROM cloud_local_owners WHERE user=?", [foreign])
                 .unwrap();
             if !send {
-                lib.conn
-                    .execute("DELETE FROM cloud_fresh_generations", [])
-                    .unwrap();
-                assert!(lib.cloud_before_play(&profile, &release).unwrap().is_none());
                 fs::remove_dir(payload.join("Save")).unwrap();
                 lib.sync(&profile, &api).unwrap();
                 assert_eq!(

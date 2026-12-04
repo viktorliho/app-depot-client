@@ -129,6 +129,40 @@ def main():
             with sqlite3.connect(root / "store/db/catalog.sqlite") as db:
                 db.execute("UPDATE releases SET state='Published' WHERE id=?", (release,))
                 db.execute("UPDATE apps SET state='Published',visibility='Public' WHERE id=?", (portable,))
+            enrollment_user = create("/users", {"username": "enrollment", "password": password})
+            def set_status(status):
+                bindings[1]["status"] = status
+                request("PUT", route, {"data": {"appDepot": {"userData": {"version": 1, "groups": [group]}}}}, admin,
+                        {"If-Match": request("GET", route, token=admin)[1]})
+            set_status("candidate")
+            for direction in ["first", "empty", "identical", "unresolved", "divergent"]:
+                home = root / ("proton-" + direction)
+                steam = home / ".local/share/Steam/steamapps"
+                launcher = steam / "common/Fixture/proton"
+                container = steam / "common/Container/_v2-entry-point"
+                for path in [launcher, container]:
+                    path.parent.mkdir(parents=True)
+                    path.write_text("#!/bin/sh\nexit 0\n")
+                    path.chmod(0o755)
+                (launcher.parent / "toolmanifest.vdf").write_text('"require_tool_appid" "1"')
+                (steam / "appmanifest_1.acf").write_text('"installdir" "Container"')
+                ready = home / "waiting-for-approval"
+                values = {"ORIGIN": origin, "SERVER": server_id, "USER": enrollment_user, "APP": portable,
+                          "RELEASE": release, "SESSION": device("enrollment"), "DIRECTION": "proton-" + direction,
+                          "PROTON": str(launcher), "READY": str(ready), "SLOT": str(slot)}
+                with subprocess.Popen([binary, test_name, "--ignored"],
+                                      env={**os.environ, "HOME": str(home), "XDG_DATA_HOME": str(home / ".local/share"),
+                                           "DBUS_SESSION_BUS_ADDRESS": "unix:path=/nonexistent",
+                                           **{"APP_DEPOT_TEST_CLOUD_" + k: v for k, v in values.items()}}) as process:
+                    if direction == "first":
+                        deadline = time.monotonic() + 45
+                        while not ready.exists() and process.poll() is None and time.monotonic() < deadline:
+                            time.sleep(0.05)
+                        if ready.exists():
+                            set_status("approved")
+                            ready.unlink()
+                    if process.wait(timeout=60):
+                        raise RuntimeError(f"Proton enrollment failed on {direction}")
             values = {"ORIGIN": origin, "SERVER": server_id, "USER": user, "APP": portable,
                       "RELEASE": release, "SESSIONS": json.dumps([device("player") for _ in range(4)])}
             subprocess.run([binary, "portable_device_transfers", "--ignored"], check=True,

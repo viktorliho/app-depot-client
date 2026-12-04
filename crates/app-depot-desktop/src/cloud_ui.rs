@@ -297,14 +297,16 @@ impl Desktop {
                                     scope: scope.clone(),
                                 },
                             );
+                            if g["localStatus"] == "Review required" {
                             offer(
                                 ui,
-                                if g["localStatus"] == "Review required" { "Review local ownership and import" } else { "Import local saves into this account" },
+                                "Review local ownership and import",
                                 CloudAction::Import {
                                     group: group.clone(),
                                     scope: scope.clone(),
                                 },
                             );
+                            }
                             if let Some(head) = g["head"]["id"].as_str() {
                                 offer(
                                     ui,

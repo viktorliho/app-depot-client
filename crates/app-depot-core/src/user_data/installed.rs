@@ -238,6 +238,23 @@ impl InstalledScope {
             prefix.as_deref(),
         )
     }
+    fn claim_requires_review(
+        &self,
+        db: &rusqlite::Connection,
+        profile: &ServerProfileId,
+        owner: &Owner,
+        path: &str,
+        inherited: bool,
+    ) -> Result<bool, LibraryError> {
+        use rusqlite::params;
+        // Older versions removed path claims on logout but retained the generation binding.
+        let prior_account: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM cloud_bindings WHERE generation=? AND (server!=? OR user!=?))",
+            params![self.generation,owner.server.to_string(),owner.user.to_string()], |row|row.get(0))?;
+        let exact:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM cloud_local_owners WHERE path=? AND profile=? AND server=? AND user=?)",params![path,profile.0,owner.server.to_string(),owner.user.to_string()],|r|r.get(0))?;
+        let overlap:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM cloud_local_owners WHERE (path!=? OR profile!=? OR server!=? OR user!=?) AND (path=? OR instr(path||'/',?||'/')=1 OR instr(?||'/',path||'/')=1))",params![path,profile.0,owner.server.to_string(),owner.user.to_string(),path,path,path],|r|r.get(0))?;
+        Ok((inherited || prior_account) && !exact || overlap)
+    }
     fn bind_local(
         &self,
         lib: &mut Library,
@@ -256,7 +273,6 @@ impl InstalledScope {
         if !unchanged {
             return Err(invalid("Account changed during cloud import"));
         }
-        let fresh:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM cloud_fresh_generations WHERE generation=? AND profile=? AND server=? AND user=?)",params![self.generation,profile.0,owner.server.to_string(),owner.user.to_string()],|r|r.get(0))?;
         let mut inherited = false;
         if automatic {
             use rusqlite::OptionalExtension;
@@ -304,26 +320,8 @@ impl InstalledScope {
                     "A previous owner must finish recovering these game files",
                 ));
             }
-            if automatic {
-                let exact:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM cloud_local_owners WHERE path=? AND profile=? AND server=? AND user=?)",params![path,profile.0,owner.server.to_string(),owner.user.to_string()],|r|r.get(0))?;
-                let overlap:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM cloud_local_owners WHERE (path!=? OR profile!=? OR server!=? OR user!=?) AND (path=? OR instr(path||'/',?||'/')=1 OR instr(?||'/',path||'/')=1))",params![path,profile.0,owner.server.to_string(),owner.user.to_string(),path,path,path],|r|r.get(0))?;
-                if inherited && !exact
-                    || overlap
-                    || !(exact
-                        || (src.root == "install"
-                            || fresh
-                                && matches!(
-                                    src.root.as_str(),
-                                    "managedAppData"
-                                        | "winDocuments"
-                                        | "winLocalAppData"
-                                        | "winRoamingAppData"
-                                        | "winSavedGames"
-                                ))
-                            && super::capture::pristine(&roots[&src.root], &src.path, fresh)?)
-                {
-                    return Err(invalid("Review required for local ownership"));
-                }
+            if automatic && self.claim_requires_review(&tx, profile, owner, &path, inherited)? {
+                return Err(invalid("Review required for local ownership"));
             }
             // An explicit transfer invalidates overlapping claims, including a previous
             // owner that registered a parent directory instead of individual files.
@@ -363,9 +361,10 @@ impl InstalledScope {
                     g.group_id
                 ],
             )?;
-            if capture(&g.binding.sources, roots)?.inventory().is_empty() {
-                tx.execute("UPDATE cloud_streams SET base=NULL,inventory='[]' WHERE server=? AND user=? AND app=? AND group_id=? AND format=?",params![owner.server.to_string(),owner.user.to_string(),self.app,g.group_id,g.binding.format_id])?;
-            }
+            // A different generation or declaration with pre-existing files has no
+            // proven ancestor. Compare it to the remote head as an independent device.
+            capture(&g.binding.sources, roots)?;
+            tx.execute("UPDATE cloud_streams SET base=NULL,inventory='[]' WHERE server=? AND user=? AND app=? AND group_id=? AND format=?",params![owner.server.to_string(),owner.user.to_string(),self.app,g.group_id,g.binding.format_id])?;
         }
         if !automatic {
             tx.execute("DELETE FROM cloud_initial WHERE generation=? AND server=? AND user=? AND group_id=?",params![self.generation,owner.server.to_string(),owner.user.to_string(),g.group_id])?;
@@ -396,7 +395,7 @@ impl InstalledScope {
         }
         Ok(())
     }
-    /// A one-shot local import. An existing observed path is never claimed by signing in.
+    /// Explicitly transfer a source when automatic registration is blocked.
     /// The caller presents the scope and explicit import decision for this account.
     pub fn import_existing(
         &self,
@@ -797,7 +796,20 @@ impl Library {
                 });
             if old.enabled != enabled {
                 old.enabled = enabled;
-                self.conn.execute("UPDATE cloud_bindings SET plan=?, last_status=? WHERE generation=? AND server=? AND user=? AND group_id=?",params![serde_json::to_string(&old)?,if enabled {"Enabled"} else {"Disabled"},local.generation,owner.server.to_string(),owner.user.to_string(),old.group_id])?;
+                let tx = self.conn.transaction()?;
+                if enabled {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO cloud_initial VALUES(?,?,?,?)",
+                        params![
+                            local.generation,
+                            owner.server.to_string(),
+                            owner.user.to_string(),
+                            old.group_id
+                        ],
+                    )?;
+                }
+                tx.execute("UPDATE cloud_bindings SET plan=?, last_status=? WHERE generation=? AND server=? AND user=? AND group_id=?",params![serde_json::to_string(&old)?,if enabled {"Enabled"} else {"Disabled"},local.generation,owner.server.to_string(),owner.user.to_string(),old.group_id])?;
+                tx.commit()?;
             }
         }
         if declaration["personalAppEnabled"] == false {
@@ -850,6 +862,12 @@ impl Library {
                 continue;
             }
             let local = self.cloud_installation(profile, &release)?;
+            if self
+                .sync_initial_groups(profile, api, &local, &release)
+                .is_err()
+            {
+                continue;
+            }
             let pending=self.conn.prepare("SELECT s.group_id,s.format FROM cloud_streams s JOIN cloud_jobs j ON j.stream=s.id JOIN cloud_job_generations g ON g.stream=j.stream WHERE g.generation=? AND s.server=? AND s.user=? AND j.blocked IS NULL AND j.alternative IS NULL")?.query_map(rusqlite::params![local.generation,owner.server.to_string(),owner.user.to_string()],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?.collect::<Result<Vec<_>,_>>()?;
             for (group, format) in pending {
                 let _ = self.resume_cloud_upload(
@@ -863,6 +881,36 @@ impl Library {
                     },
                 );
             }
+        }
+        Ok(())
+    }
+    fn sync_initial_groups(
+        &mut self,
+        profile: &ServerProfileId,
+        api: &ApiClient,
+        local: &InstalledScope,
+        release: &str,
+    ) -> Result<(), LibraryError> {
+        let owner = Owner::current(self, profile)?;
+        let initial: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM cloud_initial WHERE generation=? AND server=? AND user=?)",
+            rusqlite::params![
+                local.generation,
+                owner.server.to_string(),
+                owner.user.to_string()
+            ],
+            |r| r.get(0),
+        )?;
+        if initial {
+            let mut play = CloudPlay {
+                observed: BTreeMap::new(),
+                profile: profile.clone(),
+                generation: local.generation.clone(),
+                epoch: self.profile(profile)?.epoch,
+                release: release.into(),
+                owner,
+            };
+            self.cloud_play_sync(&mut play, false, Some(api))?;
         }
         Ok(())
     }
@@ -892,7 +940,7 @@ impl Library {
             release: release.into(),
             owner,
         };
-        self.cloud_play_sync(&mut play, false)?;
+        self.cloud_play_sync(&mut play, false, None)?;
         let conflict: bool = self.conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM cloud_jobs j JOIN cloud_job_generations g USING(stream)
              JOIN cloud_streams s ON s.id=j.stream JOIN cloud_bindings b ON b.generation=g.generation
@@ -910,10 +958,15 @@ impl Library {
     }
 
     pub fn cloud_after_exit(&mut self, mut play: CloudPlay) -> Result<(), LibraryError> {
-        self.cloud_play_sync(&mut play, true)
+        self.cloud_play_sync(&mut play, true, None)
     }
 
-    fn cloud_play_sync(&mut self, play: &mut CloudPlay, after: bool) -> Result<(), LibraryError> {
+    fn cloud_play_sync(
+        &mut self,
+        play: &mut CloudPlay,
+        after: bool,
+        refresh: Option<&ApiClient>,
+    ) -> Result<(), LibraryError> {
         use rusqlite::params;
         let profile = &play.profile;
         let owner = &play.owner;
@@ -926,7 +979,10 @@ impl Library {
             return Err(invalid("Installed generation changed during Play"));
         }
         let plans=self.conn.prepare("SELECT plan FROM cloud_bindings WHERE profile=? AND generation=? AND server=? AND user=? ORDER BY group_id")?.query_map(params![profile.0,play.generation,owner.server.to_string(),owner.user.to_string()],|r|r.get::<_,String>(0))?.collect::<Result<Vec<_>,_>>()?;
-        let api = match self.cloud_connection(profile) {
+        let api = match refresh
+            .cloned()
+            .map_or_else(|| self.cloud_connection(profile), Ok)
+        {
             Ok(api) => Some(api),
             Err(LibraryError::Api(crate::api::ApiError::Transport(_))) => None,
             Err(e) => {
@@ -939,6 +995,10 @@ impl Library {
         };
         for plan in plans {
             let mut cached: Group = serde_json::from_str(&plan)?;
+            let initial:bool=self.conn.query_row("SELECT EXISTS(SELECT 1 FROM cloud_initial WHERE generation=? AND server=? AND user=? AND group_id=?)",params![local.generation,owner.server.to_string(),owner.user.to_string(),cached.group_id],|r|r.get(0))?;
+            if refresh.is_some() && !initial {
+                continue;
+            }
             self.conn.execute("UPDATE cloud_bindings SET last_status='Synchronizing' WHERE profile=? AND generation=? AND server=? AND user=? AND group_id=?",params![profile.0,play.generation,owner.server.to_string(),owner.user.to_string(),cached.group_id])?;
             let result = (|| -> Result<&'static str, LibraryError> {
                 if cached.env.release_id != local.env.release_id
@@ -988,7 +1048,6 @@ impl Library {
                 }
                 let mut no_local_files = false;
                 if after {
-                    let initial:bool=self.conn.query_row("SELECT EXISTS(SELECT 1 FROM cloud_initial WHERE generation=? AND server=? AND user=? AND group_id=?)",params![local.generation,owner.server.to_string(),owner.user.to_string(),g.group_id],|r|r.get(0))?;
                     if initial {
                         return Err(invalid(
                             "Review required before publishing independent local progress",
@@ -1099,6 +1158,36 @@ impl Library {
                                 }
                             }
                             other => other?,
+                        }
+                    } else if !after && initial {
+                        let lease = self.manifest_lifecycle_lock()?;
+                        local.idle(self)?;
+                        local.owns(self, profile, owner, &g, &roots)?;
+                        let snapshot = capture(&g.binding.sources, &roots)?;
+                        no_local_files = snapshot.inventory().is_empty();
+                        if !no_local_files {
+                            std::thread::sleep(Duration::from_millis(500));
+                            local.idle(self)?;
+                            if capture(&g.binding.sources, &roots)?.inventory()
+                                != snapshot.inventory()
+                            {
+                                return Err(invalid("Game data is still changing"));
+                            }
+                            self.stage_cloud_snapshot(
+                                profile,
+                                owner,
+                                &stream,
+                                &local.env,
+                                &g.scope_digest,
+                                &snapshot,
+                            )?;
+                            drop(lease);
+                            if matches!(
+                                self.resume_cloud_upload(profile, api, owner, &stream)?,
+                                Some(crate::api::user_data::Publication::Conflict { .. })
+                            ) {
+                                return Ok("Conflict");
+                            }
                         }
                     }
                     if !after {
@@ -1304,6 +1393,9 @@ impl Library {
                 api.user_data(owner.server, owner.user)?
                     .app_policy(app, enabled)?;
                 self.discover_cloud_bindings(profile, api, release)?;
+                if enabled {
+                    self.sync_initial_groups(profile, api, &local, release)?;
+                }
             }
             CloudAction::Rollback => {
                 api.user_data(owner.server, owner.user)?;
@@ -1329,7 +1421,9 @@ impl Library {
                 }
             }
             CloudAction::Enable { group, scope } => {
-                local.set_consent(api, &owner, &group, &scope, true)?
+                local.set_consent(api, &owner, &group, &scope, true)?;
+                self.discover_cloud_bindings(profile, api, release)?;
+                self.sync_initial_groups(profile, api, &local, release)?;
             }
             CloudAction::Disable { group, scope } => {
                 let g = local.group(api, &owner, &group, &scope)?;
@@ -1543,7 +1637,30 @@ impl Library {
                     "Disabled".to_owned(),
                 _ if !g.enabled => "Disabled".to_owned(),
                 _ if status.as_deref() == Some("Enabled") => "Registered".to_owned(),
-                _ => status.unwrap_or_else(|| "Review required".to_owned()),
+                _ if status.is_some() => status.unwrap(),
+                _ if !store.policy_v1 => "Review required".to_owned(),
+                _ => match local.roots(self, profile, &owner, &g) {
+                    Ok(roots) => {
+                        let mut review = false;
+                        for src in &g.binding.sources {
+                            let path = roots[&src.root].join(&src.path);
+                            let path = path
+                                .to_str()
+                                .ok_or_else(|| invalid("Unsupported source path"))?
+                                .replace(std::path::MAIN_SEPARATOR, "/")
+                                .to_ascii_lowercase();
+                            review |= local
+                                .claim_requires_review(&self.conn, profile, &owner, &path, false)?;
+                        }
+                        if review {
+                            "Review required"
+                        } else {
+                            "Awaiting enrollment"
+                        }
+                        .to_owned()
+                    }
+                    Err(error) => format!("Error · {error}"),
+                },
             });
             if let Some(id) = super::state::stream_id(&self.conn, &owner, &stream)? {
                 let pending: Option<Option<String>> = self
