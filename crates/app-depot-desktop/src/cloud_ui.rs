@@ -249,6 +249,9 @@ impl Desktop {
                             ui.label(if g["enabled"] == true { "Server policy enabled" } else { "Server policy disabled" });
                         }
                         ui.label(format!("This device · {}", g["localStatus"].as_str().unwrap_or_default()));
+                        if report["offline"] != true && report["administrativelyEnabled"] != false && report["personalAppEnabled"] != false && g["head"].is_null() {
+                            ui.label("No remote snapshot");
+                        }
                         if g["pending"] == true {
                             ui.label("Upload pending");
                         }

@@ -44,6 +44,7 @@ export function CloudSaves({request}:{request:(action:CloudAction)=>Promise<Clou
       const sources=g.binding.sources.map(s=>[s.root+'/'+s.path,s.type,...(s.depth===undefined?[]:[`Depth ${s.depth}`]),...(s.exclude??[]).map(x=>`Exclude ${x}`),...(s.files??s.include??s.properties?.map(p=>p.section+'/'+p.key)??[])].join(' · ')).join('\n');
       return <React.Fragment key={g.groupId}>
         <PanelSectionRow>{g.title}{!data.offline && ` · Server policy ${g.enabled?'enabled':'disabled'}`} · This device · {g.localStatus}{g.pending?' · Upload pending':''}</PanelSectionRow>
+        {!data.offline && data.administrativelyEnabled!==false && data.personalAppEnabled!==false && !g.head && <PanelSectionRow>No remote snapshot</PanelSectionRow>}
         {data?.administrativelyEnabled!==false&&data?.personalAppEnabled!==false&&g.binding.status==='approved'&&<PanelSectionRow><ButtonItem disabled={busy} onClick={()=>confirm(g.enabled?'Disable Cloud Saves':'Enable Cloud Saves',sources,{...target,action:g.enabled?'disable':'enable'})}>{g.enabled?'Disable':'Review and enable'}</ButtonItem></PanelSectionRow>}
         {!data?.offline&&data?.administrativelyEnabled!==false&&data?.personalAppEnabled!==false&&g.enabled&&<>
           {g.pending&&<PanelSectionRow><ButtonItem disabled={busy} onClick={()=>void run({...target,action:'retry'})}>Retry pending upload</ButtonItem></PanelSectionRow>}

@@ -310,7 +310,16 @@ impl InstalledScope {
                 if inherited && !exact
                     || overlap
                     || !(exact
-                        || (src.root == "install" || fresh && src.root == "managedAppData")
+                        || (src.root == "install"
+                            || fresh
+                                && matches!(
+                                    src.root.as_str(),
+                                    "managedAppData"
+                                        | "winDocuments"
+                                        | "winLocalAppData"
+                                        | "winRoamingAppData"
+                                        | "winSavedGames"
+                                ))
                             && super::capture::pristine(&roots[&src.root], &src.path, fresh)?)
                 {
                     return Err(invalid("Review required for local ownership"));
@@ -977,6 +986,7 @@ impl Library {
                         local.pull_head(self, profile, api, owner, &g.group_id, &g.scope_digest)?;
                     }
                 }
+                let mut no_local_files = false;
                 if after {
                     let initial:bool=self.conn.query_row("SELECT EXISTS(SELECT 1 FROM cloud_initial WHERE generation=? AND server=? AND user=? AND group_id=?)",params![local.generation,owner.server.to_string(),owner.user.to_string(),g.group_id],|r|r.get(0))?;
                     if initial {
@@ -1011,6 +1021,7 @@ impl Library {
                             return Err(invalid("Review required for files missing before launch"));
                         }
                     }
+                    no_local_files = snapshot.inventory().is_empty();
                     self.stage_cloud_snapshot(
                         profile,
                         owner,
@@ -1102,7 +1113,9 @@ impl Library {
                         capture(&g.binding.sources, &roots)?.inventory(),
                     );
                 }
-                Ok(if connection.is_some() {
+                Ok(if no_local_files && connection.is_some() {
+                    "No local save files"
+                } else if connection.is_some() {
                     "Synced"
                 } else {
                     "Offline pending"

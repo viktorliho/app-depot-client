@@ -310,3 +310,92 @@ mod windows_tests {
         assert_eq!(roots["winSavedGames"], known);
     }
 }
+
+#[cfg(test)]
+mod portability_tests {
+    use super::*;
+    use crate::user_data::{apply::changes, capture::capture};
+    use std::fs;
+
+    #[test]
+    fn windows_progress_round_trips_between_distinct_local_layouts() {
+        let temp = tempfile::tempdir().unwrap();
+        let sources: Vec<Source> = serde_json::from_value(serde_json::json!([{
+            "id":"saves","root":"winDocuments","path":"My Games/Fixture/Saves",
+            "type":"directory","depth":1,"include":["slot{digits}.osg"],"exclude":[]
+        }]))
+        .unwrap();
+        let mut devices = Vec::new();
+        for name in ["desktop", "handheld", "wine", "windows"] {
+            let prefix = temp.path().join(name);
+            fs::create_dir(&prefix).unwrap();
+            #[cfg(target_os = "linux")]
+            let roots = {
+                assert!(
+                    resolve(
+                        &sources,
+                        "observed",
+                        "windows/x86_64",
+                        &prefix,
+                        &prefix,
+                        Some(&prefix)
+                    )
+                    .is_err()
+                );
+                let registry = format!(
+                    r#"[Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Shell Folders]
+"Personal"="C:\\users\\{name}\\Documents"
+"#
+                );
+                fs::write(prefix.join("user.reg"), registry).unwrap();
+                resolve(
+                    &sources,
+                    "observed",
+                    "windows/x86_64",
+                    &prefix,
+                    &prefix,
+                    Some(&prefix),
+                )
+                .unwrap()
+            };
+            #[cfg(windows)]
+            let roots = {
+                let native = resolve(
+                    &sources,
+                    "observed",
+                    "windows/x86_64",
+                    &prefix,
+                    &prefix,
+                    None,
+                )
+                .unwrap();
+                assert!(native["winDocuments"].is_absolute());
+                // Never write into the runner's real Documents folder.
+                BTreeMap::from([("winDocuments".into(), prefix.join("Documents"))])
+            };
+            fs::create_dir_all(&roots["winDocuments"]).unwrap();
+            devices.push(roots);
+        }
+        let relative = Path::new("My Games/Fixture/Saves/campaign/slot1.osg");
+        for (sender, source) in devices.iter().enumerate() {
+            let file = source["winDocuments"].join(relative);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(&file, format!("checkpoint {sender}")).unwrap();
+            let cloud = capture(&sources, source).unwrap();
+            assert_eq!(cloud.inventory()[0].name.key, "campaign/slot1.osg");
+            for target in &devices {
+                let local = capture(&sources, target).unwrap();
+                for edit in changes(&sources, target, &local, &cloud, &Default::default()).unwrap()
+                {
+                    let journal_id = uuid::Uuid::new_v4();
+                    edit.apply(journal_id).unwrap();
+                    edit.finish(journal_id).unwrap();
+                }
+                assert_eq!(
+                    capture(&sources, target).unwrap().inventory(),
+                    cloud.inventory()
+                );
+            }
+        }
+    }
+}

@@ -132,6 +132,22 @@ impl Library {
         )?;
         let before: Vec<Entry> = serde_json::from_str(&inv)?;
         let inventory = snapshot.inventory();
+        // A vanished directory can look identical to deleting every slot while
+        // an unrelated profile source still has files. Preserve queued bytes too.
+        let sources: std::collections::HashSet<_> =
+            inventory.iter().map(|entry| &entry.name.source).collect();
+        let require_sources = |previous: &[Entry]| {
+            if previous
+                .iter()
+                .any(|entry| !sources.contains(&entry.name.source))
+            {
+                return Err(invalid(
+                    "Review required: a previously populated cloud save source is empty",
+                ));
+            }
+            Ok(())
+        };
+        require_sources(&before)?;
         let pending: Option<(String, bool)> = tx
             .query_row(
                 "SELECT request,attempted FROM cloud_jobs WHERE stream=?",
@@ -142,6 +158,17 @@ impl Library {
         let mut deferred = false;
         if let Some((pending, attempted)) = pending {
             let staged: Upload = serde_json::from_str(&pending)?;
+            require_sources(&staged.inventory)?;
+            let followup: Option<String> = tx
+                .query_row(
+                    "SELECT request FROM cloud_followup WHERE stream=?",
+                    [id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(request) = followup {
+                require_sources(&serde_json::from_str::<Upload>(&request)?.inventory)?;
+            }
             if staged.scope_digest != scope {
                 return Err(invalid(
                     "Review the pending snapshot from the previous scope",
@@ -433,6 +460,22 @@ mod tests {
             !lib.stage_cloud_snapshot(&profile, &a, &stream, &env, "scope", &snapshot)
                 .unwrap()
         );
+        let mut initial_profile = Snapshot::default();
+        initial_profile
+            .insert(
+                InventoryKey {
+                    source: "profile".into(),
+                    key: "UserData1.dat".into(),
+                },
+                b"initial".to_vec(),
+            )
+            .unwrap();
+        for incomplete in [Snapshot::default(), initial_profile] {
+            assert!(
+                lib.stage_cloud_snapshot(&profile, &a, &stream, &env, "scope", &incomplete)
+                    .is_err()
+            );
+        }
         drop(lib);
         let mut lib = Library::open(paths).unwrap();
         lib.conn
