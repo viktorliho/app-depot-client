@@ -56,3 +56,14 @@ On the personal PC, check the setup hash, install normally, launch from Start, c
 Use a fresh Windows 11 x64 account or VM without development tools and with a supported graphics driver. Check the setup hash, install without elevation, launch via Start, add the server as Guest, verify covers and release details, restart and verify the saved profile and catalog. Disconnect temporarily and verify the UI reports the error and can reconnect.
 
 Use a separate library and a disposable Windows-native Dev/Test release to download, install, verify and launch both File and Tree. Test Uninstall while the game is running and after exit, then reinstall and launch again. Restart Desktop with a managed child running and confirm removal remains refused. Repeat Setup over the existing installation, then uninstall Desktop through Settings and check that those library records and saves survive.
+
+On a Windows software adapter the Desktop processes pointer input normally. A
+small local patch to egui-wgpu 0.37.0 keeps the last rendered image of the single
+application window if the adapter supports swapchain copies. An unchanged frame
+can be presented with a texture copy. Changed geometry, texture updates, resize,
+capture and surface recovery use the normal paint path. Custom paint callbacks
+and externally managed textures also take the normal path. The software path
+uses the low-latency swapchain preset, so input need not wait behind a second
+queued frame. Hardware adapters use the upstream renderer. The patched source in `vendor/egui-wgpu` corresponds to upstream
+`7c0b40402271e8d40cda69f87cf3c2617c2e4382`. Recheck this optimization when
+updating eframe or egui-wgpu.

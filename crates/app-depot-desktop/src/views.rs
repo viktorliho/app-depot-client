@@ -540,10 +540,7 @@ impl Desktop {
         if self.profiles_loaded && self.snapshot.selected == self.active {
             return false;
         }
-        ui.horizontal(|ui| {
-            ui.spinner();
-            ui.label("Loading your library…");
-        });
+        ui.label("Loading your library…");
         true
     }
 
