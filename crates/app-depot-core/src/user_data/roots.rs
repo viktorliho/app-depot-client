@@ -399,3 +399,158 @@ mod portability_tests {
         }
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+#[ignore = "requires disposable loopback Server and four device sessions"]
+fn portable_device_transfers() {
+    use super::{apply::changes, capture::capture, snapshot::Snapshot};
+    use crate::api::{
+        ApiClient,
+        user_data::{Entry, Environment, Publication, Stream, Upload},
+    };
+    use std::fs;
+    use uuid::Uuid;
+
+    let setting = |name: &str| std::env::var(format!("APP_DEPOT_TEST_CLOUD_{name}")).unwrap();
+    let origin = setting("ORIGIN");
+    assert_eq!(
+        url::Url::parse(&origin).unwrap().host_str(),
+        Some("127.0.0.1")
+    );
+    let server = setting("SERVER").parse().unwrap();
+    let user = setting("USER").parse().unwrap();
+    let app = setting("APP");
+    let sessions: Vec<String> = serde_json::from_str(&setting("SESSIONS")).unwrap();
+    assert_eq!(sessions.len(), 4);
+    let temp = tempfile::tempdir().unwrap();
+    let mut devices = Vec::new();
+    let stream = Stream {
+        app: &app,
+        group: "progress",
+        format: "slots-v1",
+    };
+    for ((name, runtime), session) in [
+        ("desktop", "proton"),
+        ("handheld", "proton"),
+        ("custom-wine", "wine"),
+        ("windows", "native"),
+    ]
+    .into_iter()
+    .zip(sessions)
+    {
+        let client = ApiClient::new(&origin, Some(session), false).unwrap();
+        let env = Environment {
+            release_id: setting("RELEASE"),
+            runtime: runtime.into(),
+            host_platform: if runtime == "native" {
+                "windows/x86_64"
+            } else {
+                "linux/x86_64"
+            }
+            .into(),
+        };
+        let plans = client
+            .user_data(server, user)
+            .unwrap()
+            .declaration(&app, &env)
+            .unwrap();
+        let plan = &plans["groups"][0];
+        assert_eq!(plan["policyState"], "enabledByDefault");
+        assert_eq!(plan["groupId"], stream.group);
+        assert_eq!(plan["binding"]["formatId"], stream.format);
+        let sources: Vec<Source> =
+            serde_json::from_value(plan["binding"]["sources"].clone()).unwrap();
+        let prefix = temp.path().join(name);
+        fs::create_dir(&prefix).unwrap();
+        let roots = if runtime == "native" {
+            // Native known-folder lookup is covered on the Windows CI host.
+            BTreeMap::from([("winDocuments".into(), prefix.join("Documents"))])
+        } else {
+            let registry = format!(
+                r#"[Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Shell Folders]
+"Personal"="C:\\users\\{name}\\Docs"
+"#
+            );
+            fs::write(prefix.join("user.reg"), registry).unwrap();
+            resolve(
+                &sources,
+                "observed",
+                "windows/x86_64",
+                &prefix,
+                &prefix,
+                Some(&prefix),
+            )
+            .unwrap()
+        };
+        fs::create_dir_all(&roots["winDocuments"]).unwrap();
+        devices.push((
+            client,
+            env,
+            plan["scopeDigest"].as_str().unwrap().to_owned(),
+            sources,
+            roots,
+        ));
+    }
+    let mut base = None;
+    for (index, (client, env, scope, sources, roots)) in devices.iter().enumerate() {
+        let path = roots["winDocuments"].join("My Games/Fixture/Saves/campaign/slot4.osg");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, format!("checkpoint {index}")).unwrap();
+        let local = capture(sources, roots).unwrap();
+        let store = client.user_data(server, user).unwrap();
+        let request = Upload {
+            env: env.clone(),
+            scope_digest: scope.clone(),
+            base_revision: base,
+            inventory: local.inventory(),
+            deleted: vec![],
+        };
+        let up = store.prepare(&stream, Uuid::new_v4(), &request).unwrap();
+        for i in up.missing {
+            let entry = &request.inventory[i];
+            store
+                .send_entry(
+                    &stream,
+                    &up.upload_id,
+                    i,
+                    entry,
+                    local.content(&entry.name).unwrap(),
+                )
+                .unwrap();
+        }
+        let Publication::Published { revision_id, .. } =
+            store.commit(&stream, &up.upload_id).unwrap()
+        else {
+            panic!("expected new checkpoint")
+        };
+        for (reader, _, _, sources, roots) in &devices {
+            let remote = reader.user_data(server, user).unwrap();
+            assert_eq!(remote.head(&stream).unwrap()["head"]["id"], revision_id);
+            let revision = remote.revision(&stream, &revision_id).unwrap();
+            let entries: Vec<Entry> =
+                serde_json::from_value(revision["inventory"].clone()).unwrap();
+            let mut downloaded = Snapshot::default();
+            for (i, entry) in entries.iter().enumerate() {
+                downloaded
+                    .insert(
+                        entry.name.clone(),
+                        remote.content(&stream, &revision_id, i, entry).unwrap(),
+                    )
+                    .unwrap();
+            }
+            let current = capture(sources, roots).unwrap();
+            for edit in changes(sources, roots, &current, &downloaded, &Default::default()).unwrap()
+            {
+                let id = Uuid::new_v4();
+                edit.apply(id).unwrap();
+                edit.finish(id).unwrap();
+            }
+            assert_eq!(
+                capture(sources, roots).unwrap().inventory(),
+                request.inventory
+            );
+        }
+        base = Some(revision_id);
+    }
+}

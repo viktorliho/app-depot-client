@@ -103,6 +103,25 @@ def main():
                 subprocess.run([binary, test_name, "--ignored"], check=True,
                                env={**os.environ, "HOME": str(home), "DBUS_SESSION_BUS_ADDRESS": "unix:path=/nonexistent",
                                     **{"APP_DEPOT_TEST_CLOUD_" + key: value for key, value in values.items()}})
+            portable = create("/apps", {"name": "Portable Windows progress"})
+            release = create(f"/apps/{portable}/releases", {"version": "fixture", "buildPlatform": "windows/x86_64"})
+            sources = [{"id": "slots", "type": "directory", "path": "My Games/Fixture/Saves",
+                        "root": "winDocuments", "include": ["slot{digits}.osg"], "exclude": [], "depth": 1}]
+            bindings = [{"id": runtime, "runtime": runtime, "platform": "windows/x86_64",
+                         "hostPlatform": host, "formatId": "slots-v1", "status": "approved",
+                         "mode": "observed", "sources": sources}
+                        for runtime, host in [("native", "windows/x86_64"), ("proton", "linux/x86_64"), ("wine", "linux/x86_64")]]
+            route = f"/apps/{portable}/declarations"
+            group = {"id": "progress", "category": "progress", "title": "Progress", "recommended": True, "bindings": bindings}
+            request("PUT", route, {"data": {"appDepot": {"userData": {"version": 1, "groups": [group]}}}}, admin,
+                    {"If-Match": request("GET", route, token=admin)[1]})
+            with sqlite3.connect(root / "store/db/catalog.sqlite") as db:
+                db.execute("UPDATE releases SET state='Published' WHERE id=?", (release,))
+                db.execute("UPDATE apps SET state='Published',visibility='Public' WHERE id=?", (portable,))
+            values = {"ORIGIN": origin, "SERVER": server_id, "USER": user, "APP": portable,
+                      "RELEASE": release, "SESSIONS": json.dumps([device("player") for _ in range(4)])}
+            subprocess.run([binary, "portable_device_transfers", "--ignored"], check=True,
+                           env={**os.environ, **{"APP_DEPOT_TEST_CLOUD_" + k: v for k, v in values.items()}})
         finally:
             server.terminate()
             server.wait(timeout=15)
