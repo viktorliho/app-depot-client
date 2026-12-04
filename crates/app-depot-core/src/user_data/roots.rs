@@ -432,6 +432,87 @@ mod portability_tests {
     }
 }
 
+#[cfg(test)]
+fn write_test_checkpoint(path: &Path, snapshot: &super::snapshot::Snapshot) {
+    let entries = snapshot.inventory();
+    assert_eq!(entries.len(), 1);
+    let entry = &entries[0];
+    assert_eq!(entry.name.key, "campaign/slot4.osg");
+    let body = (entry, snapshot.content(&entry.name).unwrap());
+    std::fs::write(path, serde_json::to_vec(&body).unwrap()).unwrap();
+}
+
+#[cfg(test)]
+fn read_test_checkpoint(path: &Path) -> super::snapshot::Snapshot {
+    let (entry, bytes): (crate::api::user_data::Entry, Vec<u8>) =
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!(entry.name.source, "slots");
+    assert_eq!(entry.name.key, "campaign/slot4.osg");
+    let mut snapshot = super::snapshot::Snapshot::default();
+    snapshot.insert(entry.name.clone(), bytes).unwrap();
+    assert_eq!(snapshot.inventory(), [entry]);
+    snapshot
+}
+
+#[cfg(all(test, windows))]
+#[test]
+#[ignore = "requires an explicitly selected synthetic checkpoint exchange directory"]
+fn native_windows_checkpoint_exchange() {
+    use super::{apply::changes, capture::capture};
+    let exchange = PathBuf::from(std::env::var_os("APP_DEPOT_TEST_CLOUD_EXCHANGE").unwrap());
+    let sources = |path: &str| -> Vec<Source> {
+        serde_json::from_value(serde_json::json!([{
+            "id":"slots","root":"winDocuments","path":path,
+            "type":"directory","depth":1,"include":["slot{digits}.osg"],"exclude":[]
+        }]))
+        .unwrap()
+    };
+    let roots = resolve(
+        &sources("Fixture/Saves"),
+        "observed",
+        "windows/x86_64",
+        &exchange,
+        &exchange,
+        None,
+    )
+    .unwrap();
+    // Only the disposable runner's unique test directory is written or removed.
+    let fixture = tempfile::Builder::new()
+        .prefix("AppDepotFixture-")
+        .tempdir_in(&roots["winDocuments"])
+        .unwrap();
+    let folder = fixture.path().file_name().unwrap().to_str().unwrap();
+    let sources = sources(&format!("{folder}/Saves"));
+    let local_path = fixture.path().join("Saves/campaign/slot4.osg");
+    if std::env::var_os("APP_DEPOT_TEST_CLOUD_RECEIVE").is_some() {
+        for sender in 0..3 {
+            let snapshot = read_test_checkpoint(&exchange.join(format!("guest-{sender}.json")));
+            let current = capture(&sources, &roots).unwrap();
+            for edit in changes(&sources, &roots, &current, &snapshot, &Default::default()).unwrap()
+            {
+                let id = uuid::Uuid::new_v4();
+                edit.apply(id).unwrap();
+                edit.finish(id).unwrap();
+            }
+            assert_eq!(
+                std::fs::read(&local_path).unwrap(),
+                format!("checkpoint {sender}").as_bytes()
+            );
+            assert_eq!(
+                capture(&sources, &roots).unwrap().inventory(),
+                snapshot.inventory()
+            );
+        }
+    } else {
+        std::fs::create_dir_all(local_path.parent().unwrap()).unwrap();
+        std::fs::write(&local_path, b"checkpoint from native Windows").unwrap();
+        write_test_checkpoint(
+            &exchange.join("native.json"),
+            &capture(&sources, &roots).unwrap(),
+        );
+    }
+}
+
 #[cfg(all(test, target_os = "linux"))]
 #[test]
 #[ignore = "requires disposable loopback Server and four device sessions"]
@@ -525,11 +606,20 @@ fn portable_device_transfers() {
             roots,
         ));
     }
+    let exchange = std::env::var_os("APP_DEPOT_TEST_CLOUD_EXCHANGE").map(PathBuf::from);
     let mut base = None;
     for (index, (client, env, scope, sources, roots)) in devices.iter().enumerate() {
         let path = roots["winDocuments"].join("My Games/Fixture/Saves/campaign/slot4.osg");
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, format!("checkpoint {index}")).unwrap();
+        if env.runtime == "native"
+            && let Some(exchange) = &exchange
+        {
+            let native = read_test_checkpoint(&exchange.join("native.json"));
+            let key = &native.inventory()[0].name;
+            fs::write(path, native.content(key).unwrap()).unwrap();
+        } else {
+            fs::write(path, format!("checkpoint {index}")).unwrap();
+        }
         let local = capture(sources, roots).unwrap();
         let store = client.user_data(server, user).unwrap();
         let request = Upload {
@@ -557,7 +647,7 @@ fn portable_device_transfers() {
         else {
             panic!("expected new checkpoint")
         };
-        for (reader, _, _, sources, roots) in &devices {
+        for (reader, target_env, _, sources, roots) in &devices {
             let remote = reader.user_data(server, user).unwrap();
             assert_eq!(remote.head(&stream).unwrap()["head"]["id"], revision_id);
             let revision = remote.revision(&stream, &revision_id).unwrap();
@@ -571,6 +661,12 @@ fn portable_device_transfers() {
                         remote.content(&stream, &revision_id, i, entry).unwrap(),
                     )
                     .unwrap();
+            }
+            if target_env.runtime == "native"
+                && env.runtime != "native"
+                && let Some(exchange) = &exchange
+            {
+                write_test_checkpoint(&exchange.join(format!("guest-{index}.json")), &downloaded);
             }
             let current = capture(sources, roots).unwrap();
             for edit in changes(sources, roots, &current, &downloaded, &Default::default()).unwrap()

@@ -1477,6 +1477,64 @@ mod tests {
         let report = lib
             .cloud_panel(&profile, &api, &user, &app, CloudAction::Inspect)
             .unwrap();
+        if env("DIRECTION") == "recover" {
+            // An installed generation already contains gameplay when its first
+            // applicable declaration arrives. Review ownership, preserving the
+            // generation, preference and local bytes throughout the import.
+            assert!(defaults);
+            assert_eq!(report["groups"][0]["policyState"], "enabledByDefault");
+            let historical = payload.join("Save/Save5.usa");
+            fs::write(&historical, &slot).unwrap();
+            lib.conn
+                .execute("DELETE FROM cloud_fresh_generations", [])
+                .unwrap();
+            lib.sync(&profile, &api).unwrap();
+            assert!(lib.cloud_before_play(&profile, &release).unwrap().is_none());
+            let g = &report["groups"][0];
+            let imported = lib
+                .cloud_panel(
+                    &profile,
+                    &api,
+                    &user,
+                    &app,
+                    CloudAction::Import {
+                        group: g["groupId"].as_str().unwrap().into(),
+                        scope: g["scopeDigest"].as_str().unwrap().into(),
+                    },
+                )
+                .unwrap();
+            let g = &imported["groups"][0];
+            assert_eq!(g["policyState"], "enabledByDefault");
+            let store = api
+                .user_data(server.parse().unwrap(), user.parse().unwrap())
+                .unwrap();
+            let stream = crate::api::user_data::Stream {
+                app: &app,
+                group: g["groupId"].as_str().unwrap(),
+                format: g["binding"]["formatId"].as_str().unwrap(),
+            };
+            let revision = g["head"]["id"].as_str().unwrap();
+            let entries: Vec<crate::api::user_data::Entry> = serde_json::from_value(
+                store.revision(&stream, revision).unwrap()["inventory"].clone(),
+            )
+            .unwrap();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(
+                store.content(&stream, revision, 0, &entries[0]).unwrap(),
+                slot
+            );
+            assert_eq!(fs::read(historical).unwrap(), slot);
+            assert_eq!(
+                lib.release_installation(&profile, &release)
+                    .unwrap()
+                    .unwrap()
+                    .active_generation
+                    .as_deref(),
+                Some(generation.as_str())
+            );
+            NativeSecrets.delete(&secret).unwrap();
+            return;
+        }
         if defaults {
             assert_eq!(report["groups"][0]["policyState"], "enabledByDefault");
             assert_eq!(

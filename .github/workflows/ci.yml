@@ -47,6 +47,7 @@ jobs:
             dist/*.AppImage.zsync
 
   cloud-portability:
+    needs: windows
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -60,7 +61,36 @@ jobs:
       - run: rustup toolchain install 1.100.0 --profile minimal && rustup default 1.100.0
       - run: cargo build --locked --bin app-depot-server
         working-directory: test-server
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: native-windows-synthetic-slot
+          path: checkpoint-exchange
       - run: python3 scripts/test-cloud-saves.py test-server test-server/target/debug/app-depot-server
+        env:
+          APP_DEPOT_TEST_CLOUD_EXCHANGE: ${{ github.workspace }}/checkpoint-exchange
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: guest-synthetic-slots
+          path: checkpoint-exchange/guest-*.json
+          if-no-files-found: error
+          retention-days: 1
+
+  windows-cloud-restore:
+    needs: cloud-portability
+    runs-on: windows-2025
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: guest-synthetic-slots
+          path: checkpoint-exchange
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: windows-cloud-test
+          path: test-bin
+      - run: ./test-bin/cloud-test.exe native_windows_checkpoint_exchange --ignored
+        env:
+          APP_DEPOT_TEST_CLOUD_RECEIVE: "1"
+          APP_DEPOT_TEST_CLOUD_EXCHANGE: ${{ github.workspace }}/checkpoint-exchange
 
   windows:
     runs-on: windows-2025
@@ -75,6 +105,28 @@ jobs:
       - run: cargo +1.100.0 check --workspace --target x86_64-pc-windows-msvc --locked
       - run: cargo +1.100.0 clippy --workspace --all-targets --target x86_64-pc-windows-msvc --locked -- -D warnings
       - run: cargo +1.100.0 test --workspace --target x86_64-pc-windows-msvc --locked
+      - name: Capture a synthetic checkpoint in the native Windows known folder
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory checkpoint-exchange, test-bin | Out-Null
+          $nativeTest = Get-ChildItem target/x86_64-pc-windows-msvc/debug/deps/app_depot_core-*.exe
+          if (@($nativeTest).Count -ne 1) { throw 'Expected one Core library test binary' }
+          Copy-Item $nativeTest.FullName test-bin/cloud-test.exe
+          ./test-bin/cloud-test.exe native_windows_checkpoint_exchange --ignored
+        env:
+          APP_DEPOT_TEST_CLOUD_EXCHANGE: ${{ github.workspace }}/checkpoint-exchange
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: native-windows-synthetic-slot
+          path: checkpoint-exchange/native.json
+          if-no-files-found: error
+          retention-days: 1
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: windows-cloud-test
+          path: test-bin/cloud-test.exe
+          if-no-files-found: error
+          retention-days: 1
       - run: cargo +1.100.0 build -p app-depot-desktop --bin app-depot-desktop --target x86_64-pc-windows-msvc --locked
       - name: Build Windows release candidate installer
         shell: cmd

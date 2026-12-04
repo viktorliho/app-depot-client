@@ -53,8 +53,9 @@ def main():
             finally:
                 conn.close()
 
+        server_env = {k: v for k, v in os.environ.items() if not k.startswith("APP_DEPOT_")}
         server = subprocess.Popen([args.server_binary.resolve(), "serve", "--mode", "production"],
-                                  env={**os.environ, "APP_DEPOT_DATA_ROOT": str(root / "store"),
+                                  env={**server_env, "APP_DEPOT_DATA_ROOT": str(root / "store"),
                                        "APP_DEPOT_BIND": f"127.0.0.1:{port}", "APP_DEPOT_ASSETS": str(assets)},
                                   stdout=subprocess.PIPE, text=True)
         try:
@@ -103,6 +104,16 @@ def main():
                 subprocess.run([binary, test_name, "--ignored"], check=True,
                                env={**os.environ, "HOME": str(home), "DBUS_SESSION_BUS_ADDRESS": "unix:path=/nonexistent",
                                     **{"APP_DEPOT_TEST_CLOUD_" + key: value for key, value in values.items()}})
+            # A separate account starts with an existing installation and a
+            # non-empty unclaimed slot, as on the original source device.
+            recovery_user = create("/users", {"username": "returning", "password": password})
+            recovery_home = root / "returning"
+            recovery_home.mkdir()
+            values = {"ORIGIN": origin, "SERVER": server_id, "USER": recovery_user, "APP": app,
+                      "RELEASE": release, "SESSION": device("returning"), "DIRECTION": "recover", "SLOT": str(slot)}
+            subprocess.run([binary, test_name, "--ignored"], check=True,
+                           env={**os.environ, "HOME": str(recovery_home), "DBUS_SESSION_BUS_ADDRESS": "unix:path=/nonexistent",
+                                **{"APP_DEPOT_TEST_CLOUD_" + k: v for k, v in values.items()}})
             portable = create("/apps", {"name": "Portable Windows progress"})
             release = create(f"/apps/{portable}/releases", {"version": "fixture", "buildPlatform": "windows/x86_64"})
             sources = [{"id": "slots", "type": "directory", "path": "My Games/Fixture/Saves",
