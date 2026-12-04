@@ -47,6 +47,7 @@ pub fn supervisor_entrypoint() {
 }
 
 pub struct WindowsChild {
+    supervisor: Option<OwnedHandle>,
     handle: OwnedHandle,
     id: u32,
 }
@@ -66,7 +67,18 @@ impl WindowsChild {
     }
 
     fn wait_for(&self, timeout: u32) -> io::Result<Option<ExitStatus>> {
-        let handle = self.handle.as_raw_handle();
+        if let Some(supervisor) = &self.supervisor {
+            match Self::exit_status(supervisor, timeout)? {
+                Some(status) if status.success() => {}
+                Some(_) => return Err(io::Error::other("Windows game session supervisor failed")),
+                None => return Ok(None),
+            }
+        }
+        Self::exit_status(&self.handle, timeout)
+    }
+
+    fn exit_status(handle: &OwnedHandle, timeout: u32) -> io::Result<Option<ExitStatus>> {
+        let handle = handle.as_raw_handle();
         // SAFETY: the owned process handle stays live throughout both calls.
         unsafe {
             match WaitForSingleObject(handle, timeout) {
@@ -151,6 +163,7 @@ pub(crate) fn create_suspended(
     Ok(unsafe {
         Suspended {
             child: Some(WindowsChild {
+                supervisor: None,
                 handle: OwnedHandle::from_raw_handle(process.hProcess),
                 id: process.dwProcessId,
             }),
@@ -209,6 +222,7 @@ pub(crate) fn authorized_elevation(
     }
     // SAFETY: SEE_MASK_NOCLOSEPROCESS transfers ownership of the returned handle.
     let mut child = WindowsChild {
+        supervisor: None,
         handle: unsafe { OwnedHandle::from_raw_handle(info.hProcess) },
         id: 0,
     };
@@ -313,6 +327,7 @@ pub(crate) fn is_running(id: u32, started: u64) -> io::Result<bool> {
     }
     // SAFETY: successful OpenProcess returned ownership of raw.
     let process = WindowsChild {
+        supervisor: None,
         handle: unsafe { OwnedHandle::from_raw_handle(raw) },
         id,
     };
@@ -449,9 +464,9 @@ impl Library {
             prior.as_deref(),
             false,
         );
-        let (record, _job) = match record {
-            Ok((record, job)) => (record, Some(job)),
-            Err(_) => (format!("windows:{start}"), None),
+        let (record, _job, supervisor) = match record {
+            Ok((record, job, supervisor)) => (record, Some(job), Some(supervisor)),
+            Err(_) => (format!("windows:{start}"), None, None),
         };
         if self.conn.execute(
             "UPDATE installations SET process_id=?2,process_start=?3 WHERE id=?1 AND process_start='windows:pending'",
@@ -459,7 +474,9 @@ impl Library {
         )? != 1 {
             return Err(LibraryError::Invalid("could not persist launch identity".into()));
         }
-        Ok(initial.resume()?)
+        let mut child = initial.resume()?;
+        child.supervisor = supervisor;
+        Ok(child)
     }
 
     pub(crate) fn windows_generation_occupancy(
@@ -539,7 +556,7 @@ impl Library {
         }
         let (pid, start) = initial.identity()?;
         // A new Standard generation requires a live supervisor before executing.
-        let (record, _job) = crate::windows_supervisor::prepare(
+        let (record, _job, supervisor) = crate::windows_supervisor::prepare(
             &self.paths,
             &g.id,
             &initial,
@@ -553,7 +570,9 @@ impl Library {
         )? != 1 {
             return Err(LibraryError::Invalid("could not persist generation launch identity".into()));
         }
-        Ok(initial.resume()?)
+        let mut child = initial.resume()?;
+        child.supervisor = Some(supervisor);
+        Ok(child)
     }
 }
 
@@ -607,6 +626,18 @@ mod tests {
         assert!(!temp.path().join("started").exists());
         let mut child = suspended.resume().unwrap();
         assert_eq!(child.id(), pid);
+        assert_eq!(child.wait().unwrap().code(), Some(23));
+        // The primary exited but a supervised session has not yet completed.
+        let mut watcher = std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "set /p line= & exit /b 0"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let input = watcher.stdin.take().unwrap();
+        child.supervisor = Some(watcher.into());
+        assert!(child.try_wait().unwrap().is_none());
+        drop(input);
         assert_eq!(child.wait().unwrap().code(), Some(23));
         assert!(!is_running(pid, created).unwrap());
         assert_eq!(

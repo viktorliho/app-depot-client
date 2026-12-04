@@ -106,7 +106,7 @@ pub(crate) fn prepare(
     started: u64,
     previous: Option<&str>,
     generation: bool,
-) -> io::Result<(String, OwnedHandle)> {
+) -> io::Result<(String, OwnedHandle, OwnedHandle)> {
     let nonce = Uuid::new_v4();
     let job = new_job(nonce, child)?;
     let untracked = previous.is_some_and(|value| !clean_exit(value));
@@ -154,7 +154,7 @@ pub(crate) fn prepare(
         let _ = process.kill();
         let _ = process.wait();
     }
-    outcome
+    outcome.map(|(record, job)| (record, job, process.into()))
 }
 
 pub(crate) fn dispatch() -> Option<bool> {
