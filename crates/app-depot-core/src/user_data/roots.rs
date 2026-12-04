@@ -24,11 +24,21 @@ fn guest_folder(prefix: &Path, name: &str) -> Result<PathBuf, LibraryError> {
     if registry.len() > 16 * 1024 * 1024 {
         return Err(invalid("Wine user registry too large"));
     }
-    let relative = guest_registry_path(&registry, name)?;
-    Ok(prefix.join("drive_c").join(relative))
+    let (drive, relative) = guest_registry_path(&registry, name)?;
+    // Follow only the registered drive alias. Never use a host mount or a
+    // symlink below the prefix-owned drive as filesystem authority.
+    crate::launch::open_nofollow(prefix, "dosdevices", true)?;
+    let alias = prefix.join("dosdevices").join(format!("{drive}:"));
+    let mapped = std::fs::canonicalize(alias)?;
+    let approved = prefix.join("drive_c");
+    let within = mapped
+        .strip_prefix(&approved)
+        .map_err(|_| invalid("Wine shell folder drive is outside the approved prefix volume"))?;
+    crate::launch::open_nofollow(prefix, "drive_c", true)?;
+    Ok(approved.join(within).join(relative))
 }
 #[cfg(target_os = "linux")]
-fn guest_registry_path(registry: &str, name: &str) -> Result<PathBuf, LibraryError> {
+fn guest_registry_path(registry: &str, name: &str) -> Result<(char, PathBuf), LibraryError> {
     let mut selected = false;
     let mut section_seen = false;
     let mut result = None;
@@ -55,7 +65,8 @@ fn guest_registry_path(registry: &str, name: &str) -> Result<PathBuf, LibraryErr
             let (drive, relative) = v
                 .split_once(":/")
                 .ok_or_else(|| invalid("Unresolved Wine shell folder"))?;
-            if !drive.eq_ignore_ascii_case("C")
+            if drive.len() != 1
+                || !drive.as_bytes()[0].is_ascii_alphabetic()
                 || !portable(relative)
                 || relative.contains('%')
                 || result.is_some()
@@ -64,7 +75,10 @@ fn guest_registry_path(registry: &str, name: &str) -> Result<PathBuf, LibraryErr
                     "Wine shell folder outside approved prefix or ambiguous",
                 ));
             }
-            result = Some(PathBuf::from(relative));
+            result = Some((
+                char::from(drive.as_bytes()[0]).to_ascii_lowercase(),
+                PathBuf::from(relative),
+            ));
         }
     }
     result.ok_or_else(|| invalid("Wine prefix has no resolved shell folder"))
@@ -206,6 +220,15 @@ pub(super) fn resolve(
     Ok(roots)
 }
 #[cfg(all(target_os = "linux", test))]
+fn fixture_drives(prefix: &Path) {
+    std::fs::create_dir(prefix.join("dosdevices")).unwrap();
+    std::fs::create_dir(prefix.join("drive_c")).unwrap();
+    for drive in ["c:", "d:"] {
+        std::os::unix::fs::symlink("../drive_c", prefix.join("dosdevices").join(drive)).unwrap();
+    }
+    std::os::unix::fs::symlink("/", prefix.join("dosdevices/z:")).unwrap();
+}
+#[cfg(all(target_os = "linux", test))]
 mod tests {
     use super::*;
     #[test]
@@ -215,11 +238,11 @@ mod tests {
 "{4C5C32FF-BB9D-43B0-B5B4-2D72E54EAAA4}"="C:\\users\\other-user\\Custom Saves"
 "#;
         assert_eq!(
-            guest_registry_path(registry, folder).unwrap(),
+            guest_registry_path(registry, folder).unwrap().1,
             Path::new("users/other-user/Custom Saves")
         );
         for bad in [
-            registry.replace("C:", "Z:"),
+            registry.replace("C:", "BAD:"),
             registry.replace("other-user", ".."),
             registry.replace("other-user", "%USERNAME%"),
             registry.replace(folder, "Personal"),
@@ -228,7 +251,10 @@ mod tests {
             assert!(guest_registry_path(&bad, folder).is_err());
         }
         let prefix = tempfile::tempdir().unwrap();
-        std::fs::write(prefix.path().join("user.reg"), registry).unwrap();
+        fixture_drives(prefix.path());
+        std::fs::write(prefix.path().join("user.reg"), registry.replace("C:", "Z:")).unwrap();
+        assert!(guest_folder(prefix.path(), folder).is_err());
+        std::fs::write(prefix.path().join("user.reg"), registry.replace("C:", "D:")).unwrap();
         let sources: Vec<Source> = serde_json::from_value(serde_json::json!([{
             "id":"saves","root":"winSavedGames","path":"Nightdive Studios/DOOM/saves",
             "type":"directory","depth":0,"include":["*.sav"],"exclude":[]
@@ -286,10 +312,15 @@ mod tests {
 "Personal"="C:\\users\\steamuser\\My Documents"
 "#;
         assert_eq!(
-            guest_registry_path(prefix, "Personal").unwrap(),
+            guest_registry_path(prefix, "Personal").unwrap().1,
             Path::new("users/steamuser/My Documents")
         );
-        assert!(guest_registry_path(&prefix.replace("C:", "Z:"), "Personal").is_err());
+        assert_eq!(
+            guest_registry_path(&prefix.replace("C:", "D:"), "Personal")
+                .unwrap()
+                .0,
+            'd'
+        );
         assert!(guest_registry_path(&prefix.replace("users", ".."), "Personal").is_err());
     }
 }
@@ -347,6 +378,7 @@ mod portability_tests {
 "Personal"="C:\\users\\{name}\\Documents"
 "#
                 );
+                fixture_drives(&prefix);
                 fs::write(prefix.join("user.reg"), registry).unwrap();
                 resolve(
                     &sources,
@@ -472,6 +504,7 @@ fn portable_device_transfers() {
 "Personal"="C:\\users\\{name}\\Docs"
 "#
             );
+            fixture_drives(&prefix);
             fs::write(prefix.join("user.reg"), registry).unwrap();
             resolve(
                 &sources,
