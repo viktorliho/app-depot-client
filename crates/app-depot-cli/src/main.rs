@@ -41,7 +41,7 @@ fn usage() -> &'static str {
      local: profile add NAME URL | profile list [--all] | profile rename ID NAME | profile move ID URL | profile remove ID --confirm\n\
      account: account server-id | account whoami SERVER_UUID | account preferences SERVER_UUID USER_UUID | account prefer SERVER_UUID USER_UUID APP_UUID FAVORITE_BOOL HIDDEN_BOOL\n\
      device session: --profile ID account pair | password-login (JSON username and password on stdin) | logout\n\
-     cloud: cloud SERVER_UUID USER_UUID overview | declaration APP RELEASE HOST RUNTIME | head|history APP GROUP FORMAT | revision APP GROUP FORMAT REVISION\n\
+     cloud: cloud SERVER_UUID USER_UUID overview | declaration APP RELEASE TARGET HOST RUNTIME | head|history APP GROUP FORMAT | revision APP GROUP FORMAT REVISION\n\
      cloud installs: --profile ID cloud SERVER_UUID USER_UUID installed RELEASE | rollback RELEASE --confirm | enable|disable|import|pull|retry RELEASE GROUP SCOPE_DIGEST --confirm | decide RELEASE GROUP SCOPE_DIGEST HEAD SOURCE ACTION KEY --confirm\n\
      credentials: profile token-set ID --token-stdin | profile token-remove ID\n\
      sync/offline: --profile ID sync | cached-apps | cached-releases APP_ID | cached-builds APP_ID | cached-declarations RELEASE_ID\n\
@@ -1819,14 +1819,16 @@ fn run() -> Result<(), CliError> {
         }
         let result = match rest {
             [cmd] if cmd == "overview" => store.overview()?,
-            [cmd, app, release, host, runtime] if cmd == "declaration" => store.declaration(
-                app,
-                &Environment {
-                    release_id: release.clone(),
-                    host_platform: host.clone(),
-                    runtime: runtime.clone(),
-                },
-            )?,
+            [cmd, app, release, target, host, runtime] if cmd == "declaration" => store
+                .declaration(
+                    app,
+                    &Environment {
+                        release_id: release.clone(),
+                        target_platform: target.clone(),
+                        host_platform: host.clone(),
+                        runtime: runtime.clone(),
+                    },
+                )?,
             [cmd, app, group, format] if cmd == "resume" => {
                 let id = options.profile.as_ref().ok_or_else(|| {
                     ApiError::Config("Select a profile to resume a cloud job".into())

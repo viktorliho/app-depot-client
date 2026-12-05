@@ -25,7 +25,7 @@ def main():
                             "--no-run", "--message-format=json"], check=True, stdout=subprocess.PIPE, text=True)
     binary, = [item["executable"] for line in build.stdout.splitlines()
                if (item := json.loads(line)).get("executable") and item["target"]["name"] == "app_depot_core"]
-    manifest = json.loads((args.server_checkout / "store/v3/recipes/org.oldunreal.unreal-gold.json").read_text())["userData"]
+    manifest = json.loads((args.server_checkout / "store/v5/recipes/org.oldunreal.unreal-gold.json").read_text())["userData"]
     with tempfile.TemporaryDirectory(prefix="app-depot-cloud-") as directory:
         root = Path(directory)
         assets = root / "web"
@@ -116,23 +116,18 @@ def main():
                                 **{"APP_DEPOT_TEST_CLOUD_" + k: v for k, v in values.items()}})
             portable = create("/apps", {"name": "Portable Windows progress"})
             release = create(f"/apps/{portable}/releases", {"version": "fixture", "buildPlatform": "windows/x86_64"})
-            sources = [{"id": "slots", "type": "directory", "path": "My Games/Fixture/Saves",
-                        "root": "winDocuments", "include": ["slot{digits}.osg"], "exclude": [], "depth": 1}]
-            bindings = [{"id": runtime, "runtime": runtime, "platform": "windows/x86_64",
-                         "hostPlatform": host, "formatId": "slots-v1", "status": "approved",
-                         "mode": "observed", "sources": sources}
-                        for runtime, host in [("native", "windows/x86_64"), ("proton", "linux/x86_64"), ("wine", "linux/x86_64")]]
+            sources = [{"id":"slots", "type":"directory", "locations":{"windows":{"root":"winDocuments","path":"My Games/Fixture/Saves"}, "linux":{"root":"install","path":"Save"}}, "include":["slot{digits}.osg"],"exclude":[],"depth":1}]
             route = f"/apps/{portable}/declarations"
-            group = {"id": "progress", "category": "progress", "title": "Progress", "recommended": True, "bindings": bindings}
-            request("PUT", route, {"data": {"appDepot": {"userData": {"version": 1, "groups": [group]}}}}, admin,
+            group = {"id": "progress", "category": "progress", "title": "Progress", "sources": sources}
+            request("PUT", route, {"data": {"appDepot": {"userData": {"version": 2, "groups": [group]}}}}, admin,
                     {"If-Match": request("GET", route, token=admin)[1]})
             with sqlite3.connect(root / "store/db/catalog.sqlite") as db:
                 db.execute("UPDATE releases SET state='Published' WHERE id=?", (release,))
                 db.execute("UPDATE apps SET state='Published',visibility='Public' WHERE id=?", (portable,))
             enrollment_user = create("/users", {"username": "enrollment", "password": password})
             def set_status(status):
-                bindings[1]["status"] = status
-                request("PUT", route, {"data": {"appDepot": {"userData": {"version": 1, "groups": [group]}}}}, admin,
+                groups = [group] if status == "approved" else []
+                request("PUT", route, {"data": {"appDepot": {"userData": {"version": 2, "groups": groups}}}}, admin,
                         {"If-Match": request("GET", route, token=admin)[1]})
             set_status("candidate")
             for direction in ["first", "empty", "identical", "unresolved", "divergent"]:
@@ -163,8 +158,11 @@ def main():
                             ready.unlink()
                     if process.wait(timeout=60):
                         raise RuntimeError(f"Proton enrollment failed on {direction}")
+            linux_release = create(f"/apps/{portable}/releases", {"version":"different", "buildPlatform":"linux/x86_64"})
+            with sqlite3.connect(root / "store/db/catalog.sqlite") as db:
+                db.execute("UPDATE releases SET state='Published' WHERE id=?", (linux_release,))
             values = {"ORIGIN": origin, "SERVER": server_id, "USER": user, "APP": portable,
-                      "RELEASE": release, "SESSIONS": json.dumps([device("player") for _ in range(4)])}
+                      "RELEASE": release, "LINUX_RELEASE":linux_release, "SESSIONS": json.dumps([device("player") for _ in range(5)])}
             subprocess.run([binary, "portable_device_transfers", "--ignored"], check=True,
                            env={**os.environ, **{"APP_DEPOT_TEST_CLOUD_" + k: v for k, v in values.items()}})
         finally:

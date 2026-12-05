@@ -405,7 +405,7 @@ mod portability_tests {
                 // Never write into the runner's real Documents folder.
                 BTreeMap::from([("winDocuments".into(), prefix.join("Documents"))])
             };
-            fs::create_dir_all(&roots["winDocuments"]).unwrap();
+            fs::create_dir_all(&roots[&sources[0].root]).unwrap();
             devices.push(roots);
         }
         let relative = Path::new("My Games/Fixture/Saves/campaign/slot1.osg");
@@ -485,7 +485,7 @@ fn native_windows_checkpoint_exchange() {
     let sources = sources(&format!("{folder}/Saves"));
     let local_path = fixture.path().join("Saves/campaign/slot4.osg");
     if std::env::var_os("APP_DEPOT_TEST_CLOUD_RECEIVE").is_some() {
-        for sender in 0..3 {
+        for sender in [0, 1, 2, 4] {
             let snapshot = read_test_checkpoint(&exchange.join(format!("guest-{sender}.json")));
             let current = capture(&sources, &roots).unwrap();
             for edit in changes(&sources, &roots, &current, &snapshot, &Default::default()).unwrap()
@@ -515,7 +515,7 @@ fn native_windows_checkpoint_exchange() {
 
 #[cfg(all(test, target_os = "linux"))]
 #[test]
-#[ignore = "requires disposable loopback Server and four device sessions"]
+#[ignore = "requires disposable loopback Server and five device sessions"]
 fn portable_device_transfers() {
     use super::{apply::changes, capture::capture, snapshot::Snapshot};
     use crate::api::{
@@ -535,28 +535,39 @@ fn portable_device_transfers() {
     let user = setting("USER").parse().unwrap();
     let app = setting("APP");
     let sessions: Vec<String> = serde_json::from_str(&setting("SESSIONS")).unwrap();
-    assert_eq!(sessions.len(), 4);
+    assert_eq!(sessions.len(), 5);
     let temp = tempfile::tempdir().unwrap();
     let mut devices = Vec::new();
     let stream = Stream {
         app: &app,
         group: "progress",
-        format: "slots-v1",
+        format: "data",
     };
     for ((name, runtime), session) in [
         ("desktop", "proton"),
         ("handheld", "proton"),
         ("custom-wine", "wine"),
         ("windows", "native"),
+        ("linux", "native"),
     ]
     .into_iter()
     .zip(sessions)
     {
         let client = ApiClient::new(&origin, Some(session), false).unwrap();
         let env = Environment {
-            release_id: setting("RELEASE"),
+            target_platform: if name == "linux" {
+                "linux/x86_64"
+            } else {
+                "windows/x86_64"
+            }
+            .into(),
+            release_id: setting(if name == "linux" {
+                "LINUX_RELEASE"
+            } else {
+                "RELEASE"
+            }),
             runtime: runtime.into(),
-            host_platform: if runtime == "native" {
+            host_platform: if name == "windows" {
                 "windows/x86_64"
             } else {
                 "linux/x86_64"
@@ -576,7 +587,9 @@ fn portable_device_transfers() {
             serde_json::from_value(plan["binding"]["sources"].clone()).unwrap();
         let prefix = temp.path().join(name);
         fs::create_dir(&prefix).unwrap();
-        let roots = if runtime == "native" {
+        let roots = if name == "linux" {
+            resolve(&sources, "observed", "linux/x86_64", &prefix, &prefix, None).unwrap()
+        } else if name == "windows" {
             // Native known-folder lookup is covered on the Windows CI host.
             BTreeMap::from([("winDocuments".into(), prefix.join("Documents"))])
         } else {
@@ -597,7 +610,7 @@ fn portable_device_transfers() {
             )
             .unwrap()
         };
-        fs::create_dir_all(&roots["winDocuments"]).unwrap();
+        fs::create_dir_all(&roots[&sources[0].root]).unwrap();
         devices.push((
             client,
             env,
@@ -609,9 +622,11 @@ fn portable_device_transfers() {
     let exchange = std::env::var_os("APP_DEPOT_TEST_CLOUD_EXCHANGE").map(PathBuf::from);
     let mut base = None;
     for (index, (client, env, scope, sources, roots)) in devices.iter().enumerate() {
-        let path = roots["winDocuments"].join("My Games/Fixture/Saves/campaign/slot4.osg");
+        let path = roots[&sources[0].root]
+            .join(&sources[0].path)
+            .join("campaign/slot4.osg");
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        if env.runtime == "native"
+        if env.host_platform == "windows/x86_64"
             && let Some(exchange) = &exchange
         {
             let native = read_test_checkpoint(&exchange.join("native.json"));
@@ -662,8 +677,8 @@ fn portable_device_transfers() {
                     )
                     .unwrap();
             }
-            if target_env.runtime == "native"
-                && env.runtime != "native"
+            if target_env.host_platform == "windows/x86_64"
+                && env.host_platform != "windows/x86_64"
                 && let Some(exchange) = &exchange
             {
                 write_test_checkpoint(&exchange.join(format!("guest-{index}.json")), &downloaded);

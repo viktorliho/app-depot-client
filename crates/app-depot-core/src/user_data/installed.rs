@@ -23,8 +23,6 @@ struct Binding {
     id: String,
     status: String,
     platform: String,
-    host_platform: String,
-    runtime: String,
     format_id: String,
     mode: String,
     sources: Vec<Source>,
@@ -39,6 +37,8 @@ struct Group {
     #[serde(default)]
     policy_state: Option<String>,
     group_id: String,
+    #[serde(default)]
+    local_roots: BTreeMap<String, PathBuf>,
     binding: Binding,
     scope_digest: String,
     env: Environment,
@@ -83,9 +83,18 @@ impl Library {
         };
         #[cfg(windows)]
         let runtime = "native";
+        let target_os = plan.platform.split('/').next();
+        if !(runtime == "native" && target_os == host.split('/').next()
+            || matches!(runtime, "proton" | "wine")
+                && target_os == Some("windows")
+                && host.starts_with("linux/"))
+        {
+            return Err(invalid("Unsupported Cloud Saves execution environment"));
+        }
         Ok(InstalledScope {
             app: plan.app_id,
             env: Environment {
+                target_platform: plan.platform.clone(),
                 release_id: release.into(),
                 host_platform: host.into(),
                 runtime: runtime.into(),
@@ -114,7 +123,7 @@ impl InstalledScope {
     ) -> Result<Group, LibraryError> {
         let store = api.user_data(owner.server, owner.user)?;
         let v = store.declaration(&self.app, &self.env)?;
-        if v["version"].as_u64() != Some(1) {
+        if v["version"].as_u64() != Some(2) {
             return Err(invalid("Unsupported cloud manifest version"));
         }
         let groups: Vec<Group> = serde_json::from_value(v["groups"].clone())?;
@@ -125,16 +134,15 @@ impl InstalledScope {
         if found.next().is_some()
             || g.scope_digest != scope
             || g.binding.status != "approved"
+            || g.env.target_platform != self.platform
             || g.env.release_id != self.env.release_id
             || g.env.host_platform != self.env.host_platform
-            || g.binding.host_platform != self.env.host_platform
             || g.env.runtime != self.env.runtime
-            || g.binding.runtime != self.env.runtime
             || g.binding.platform != self.platform
         {
             return Err(invalid("Cloud scope changed or binding is unsupported"));
         }
-        if store.policy_v1 {
+        {
             g.enabled &= v["administrativelyEnabled"] == true
                 && v["personalAppEnabled"] == true
                 && matches!(
@@ -338,6 +346,8 @@ impl InstalledScope {
                 ],
             )?;
         }
+        let mut cached = serde_json::to_value(g)?;
+        cached["localRoots"] = serde_json::to_value(roots)?;
         tx.execute(
             "INSERT OR REPLACE INTO cloud_bindings VALUES(?,?,?,?,?,?,?,?)",
             params![
@@ -347,7 +357,7 @@ impl InstalledScope {
                 owner.user.to_string(),
                 g.group_id,
                 g.scope_digest,
-                serde_json::to_string(g)?,
+                serde_json::to_string(&cached)?,
                 "Enabled"
             ],
         )?;
@@ -746,13 +756,10 @@ impl Library {
         api: &ApiClient,
         release: &str,
     ) -> Result<(), LibraryError> {
-        use rusqlite::params;
+        use rusqlite::{OptionalExtension, params};
         self.check_client_epoch(profile, api)?;
         let owner = Owner::current(self, profile)?;
         let store = api.user_data(owner.server, owner.user)?;
-        if !store.policy_v1 {
-            return Ok(());
-        }
         let local = self.cloud_installation(profile, release)?;
         let declaration = store.declaration(&local.app, &local.env)?;
         let available = declaration["administrativelyEnabled"] == true
@@ -833,11 +840,17 @@ impl Library {
             if !g.enabled || g.app_revision.is_empty() || g.release_revision.is_empty() {
                 continue;
             }
-            let saved:bool=self.conn.query_row("SELECT EXISTS(SELECT 1 FROM cloud_bindings WHERE generation=? AND server=? AND user=? AND group_id=? AND digest=?)",params![local.generation,owner.server.to_string(),owner.user.to_string(),g.group_id,g.scope_digest],|r|r.get(0))?;
-            if saved {
-                continue;
-            }
             let roots = local.roots(self, profile, &owner, &g)?;
+            let saved:Option<String>=self.conn.query_row("SELECT plan FROM cloud_bindings WHERE generation=? AND server=? AND user=? AND group_id=? AND digest=?",params![local.generation,owner.server.to_string(),owner.user.to_string(),g.group_id,g.scope_digest],|r|r.get(0)).optional()?;
+            if let Some(plan) = saved {
+                let prior: Group = serde_json::from_str(&plan)?;
+                if prior.env.runtime == local.env.runtime
+                    && prior.env.host_platform == local.env.host_platform
+                    && prior.local_roots == roots
+                {
+                    continue;
+                }
+            }
             self.check_client_epoch(profile, api)?;
             match local.bind_local(self, profile, &owner, &g, &roots, true) {
                 Ok(()) => {}
@@ -1010,6 +1023,7 @@ impl Library {
                         "Review Cloud Saves for the changed execution environment",
                     ));
                 }
+                let bound_roots = cached.local_roots.clone();
                 let (g, connection) = if let Some(connection) = api.as_ref() {
                     self.check_client_epoch(profile, connection)?;
                     match local.group(connection, owner, &cached.group_id, &cached.scope_digest) {
@@ -1039,6 +1053,11 @@ impl Library {
                     format: &g.binding.format_id,
                 };
                 let roots = local.roots(self, profile, owner, &g)?;
+                if roots != bound_roots {
+                    return Err(invalid(
+                        "Cloud save location changed; refresh the catalog before synchronization",
+                    ));
+                }
                 local.owns(self, profile, owner, &g, &roots)?;
                 if let Some(api) = connection {
                     let recovery:bool=self.conn.query_row("SELECT EXISTS(SELECT 1 FROM cloud_apply a JOIN cloud_streams s ON a.stream=s.id WHERE a.generation=? AND s.server=? AND s.user=? AND s.app=? AND s.group_id=? AND s.format=?)",params![local.generation,owner.server.to_string(),owner.user.to_string(),stream.app,stream.group,stream.format],|r|r.get(0))?;
@@ -1638,7 +1657,6 @@ impl Library {
                 _ if !g.enabled => "Disabled".to_owned(),
                 _ if status.as_deref() == Some("Enabled") => "Registered".to_owned(),
                 _ if status.is_some() => status.unwrap(),
-                _ if !store.policy_v1 => "Review required".to_owned(),
                 _ => match local.roots(self, profile, &owner, &g) {
                     Ok(roots) => {
                         let mut review = false;

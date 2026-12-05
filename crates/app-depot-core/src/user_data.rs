@@ -1,4 +1,4 @@
-//! Device-side adapters for UserDataManifestV1.
+//! Device-side adapters for UserDataManifestV2.
 #[cfg(any(target_os = "linux", windows))]
 pub mod apply;
 pub mod capture;

@@ -8,6 +8,7 @@ use uuid::Uuid;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Environment {
+    pub target_platform: String,
     pub release_id: String,
     pub host_platform: String,
     pub runtime: String,
@@ -61,7 +62,6 @@ pub enum Publication {
 
 pub struct DeviceStore<'a> {
     api: &'a ApiClient,
-    pub policy_v1: bool,
 }
 impl ApiClient {
     pub fn user_data(&self, server: Uuid, user: Uuid) -> Result<DeviceStore<'_>, ApiError> {
@@ -70,24 +70,27 @@ impl ApiClient {
             .unknown
             .get("userDataVersions")
             .and_then(Value::as_array)
-            .is_some_and(|v| v.iter().any(|n| n.as_u64() == Some(1)))
+            .is_some_and(|v| v.iter().any(|n| n.as_u64() == Some(2)))
         {
             return Err(ApiError::Incompatible(
-                "Server does not advertise UserDataManifestV1".into(),
+                "Server does not advertise UserDataManifestV2".into(),
             ));
         }
         let me = self.verify_identity(server)?;
         if me.user_id.parse() != Ok(user) || !matches!(me.session, Session::Device { .. }) {
             return Err(ApiError::Authorization(None));
         }
-        Ok(DeviceStore {
-            api: self,
-            policy_v1: caps
-                .unknown
-                .get("userDataPolicyVersion")
-                .and_then(Value::as_u64)
-                == Some(1),
-        })
+        if caps
+            .unknown
+            .get("userDataPolicyVersion")
+            .and_then(Value::as_u64)
+            != Some(1)
+        {
+            return Err(ApiError::Incompatible(
+                "Cloud Saves account policy unavailable".into(),
+            ));
+        }
+        Ok(DeviceStore { api: self })
     }
 }
 
@@ -139,17 +142,13 @@ impl DeviceStore<'_> {
             .url(&["me", "user-data", "apps", app, "declaration"], None, None)?;
         url.query_pairs_mut()
             .append_pair("releaseId", &env.release_id)
+            .append_pair("targetPlatform", &env.target_platform)
             .append_pair("hostPlatform", &env.host_platform)
             .append_pair("runtime", &env.runtime);
         self.api.read_url(&url).map(|(v, _)| v)
     }
 
     pub fn app_policy(&self, app: &str, enabled: bool) -> Result<(), ApiError> {
-        if !self.policy_v1 {
-            return Err(ApiError::Incompatible(
-                "Personal App policy unavailable".into(),
-            ));
-        }
         no_content(
             self.request("PUT", &["me", "user-data", "apps", app, "policy"])?
                 .set("Content-Type", "application/json")

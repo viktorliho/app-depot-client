@@ -443,6 +443,7 @@ mod tests {
             )
             .unwrap();
         let env = Environment {
+            target_platform: "linux/x86_64".into(),
             release_id: "release".into(),
             host_platform: "linux/x86_64".into(),
             runtime: "native".into(),

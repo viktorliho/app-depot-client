@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 #[test]
-#[ignore = "requires an explicitly configured isolated loopback UserDataManifestV1 fixture"]
+#[ignore = "requires an explicitly configured isolated loopback UserDataManifestV2 fixture"]
 fn isolated_device_stream() {
     let env = |key: &str| std::env::var(key).unwrap();
     let origin = env("APP_DEPOT_TEST_CLOUD_ORIGIN");
@@ -21,6 +21,7 @@ fn isolated_device_stream() {
     let user = env("APP_DEPOT_TEST_CLOUD_USER").parse().unwrap();
     let store = client.user_data(server, user).unwrap();
     let env = Environment {
+        target_platform: "linux/x86_64".into(),
         release_id: env("APP_DEPOT_TEST_CLOUD_RELEASE"),
         host_platform: "linux/x86_64".into(),
         runtime: "native".into(),
@@ -36,10 +37,10 @@ fn isolated_device_stream() {
     let stream = Stream {
         app: &app,
         group: "progress",
-        format: "profiles",
+        format: "data",
     };
     store
-        .grant(&app, stream.group, "native", &env, scope, true)
+        .grant(&app, stream.group, "linux", &env, scope, true)
         .unwrap();
     assert!(store.head(&stream).unwrap()["head"].is_null());
     let name = InventoryKey {

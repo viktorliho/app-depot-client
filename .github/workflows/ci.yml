@@ -84,7 +84,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           repository: viktorliho/app-depot-server
-          ref: 9f455281dc3601c9a7d8c9efa96ff42c608ea658
+          ref: a668ff128d9bb9544db127982f8a8e01a6f65109
           path: test-server
           persist-credentials: false
       - run: sudo apt-get update && sudo apt-get install -y clang llvm lld libdbus-1-dev libarchive-dev

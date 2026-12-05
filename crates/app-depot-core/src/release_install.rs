@@ -1477,10 +1477,6 @@ mod tests {
         let installation = lib.install_saved_plan(&profile, &plan_id, None).unwrap();
         let generation = installation.active_generation.unwrap();
         let payload = &installation.generations[0].path;
-        let defaults = api
-            .user_data(server.parse().unwrap(), user.parse().unwrap())
-            .unwrap()
-            .policy_v1;
         if proton {
             let prefix = lib
                 .application_runtime(&profile, &app)
@@ -1589,6 +1585,22 @@ mod tests {
             } else {
                 assert_eq!(g["history"].as_array().unwrap().len(), 1);
             }
+            if direction == "proton-identical" {
+                let registry = prefix.join("user.reg");
+                let redirected = prefix.join("drive_c/users/player/RedirectedDocs");
+                fs::create_dir(&redirected).unwrap();
+                let previous = fs::read_to_string(&registry).unwrap();
+                fs::write(&registry, previous.replace("Documents", "RedirectedDocs")).unwrap();
+                lib.sync(&profile, &api).unwrap();
+                assert_eq!(
+                    fs::read(redirected.join("My Games/Fixture/Saves/slot1.osg")).unwrap(),
+                    slot
+                );
+                let after = lib
+                    .cloud_panel(&profile, &api, &user, &app, CloudAction::Inspect)
+                    .unwrap();
+                assert_eq!(after["groups"][0]["head"]["id"], original);
+            }
             assert_eq!(fs::read(file).unwrap(), slot);
             assert_eq!(
                 lib.release_installation(&profile, &release)
@@ -1608,7 +1620,6 @@ mod tests {
             // An installed generation already contains gameplay when its first
             // applicable declaration arrives. Refresh alone preserves the
             // generation, preference and local bytes throughout the import.
-            assert!(defaults);
             assert_eq!(report["groups"][0]["policyState"], "enabledByDefault");
             let historical = payload.join("Save/Save5.usa");
             fs::write(&historical, &slot).unwrap();
@@ -1654,82 +1665,55 @@ mod tests {
             NativeSecrets.delete(&secret).unwrap();
             return;
         }
-        if defaults {
-            assert_eq!(report["groups"][0]["policyState"], "enabledByDefault");
+        assert_eq!(report["groups"][0]["policyState"], "enabledByDefault");
+        assert_eq!(
+            lib.conn
+                .query_row("SELECT count(*) FROM cloud_bindings", [], |r| r
+                    .get::<_, i32>(0))
+                .unwrap(),
+            0
+        );
+        let disabled = lib
+            .cloud_panel(
+                &profile,
+                &api,
+                &user,
+                &app,
+                CloudAction::AppPolicy { enabled: false },
+            )
+            .unwrap();
+        assert_eq!(disabled["personalAppEnabled"], false);
+        // Restore the personal switch out of process, as the Portal would.
+        api.user_data(server.parse().unwrap(), user.parse().unwrap())
+            .unwrap()
+            .app_policy(&app, true)
+            .unwrap();
+        let foreign = uuid::Uuid::new_v4().to_string();
+        lib.conn
+            .execute(
+                "INSERT INTO cloud_local_owners VALUES(?,?,?,?)",
+                params![
+                    payload.join("Save").to_string_lossy().to_ascii_lowercase(),
+                    profile.0,
+                    server,
+                    foreign
+                ],
+            )
+            .unwrap();
+        assert!(lib.cloud_before_play(&profile, &release).unwrap().is_none());
+        lib.conn
+            .execute("DELETE FROM cloud_local_owners WHERE user=?", [foreign])
+            .unwrap();
+        if !send {
+            fs::remove_dir(payload.join("Save")).unwrap();
+            lib.sync(&profile, &api).unwrap();
             assert_eq!(
                 lib.conn
-                    .query_row("SELECT count(*) FROM cloud_bindings", [], |r| r
-                        .get::<_, i32>(0))
+                    .query_row("SELECT count(*) FROM cloud_bindings", [], |row| row
+                        .get::<_, usize>(0))
                     .unwrap(),
-                0
+                1
             );
-            let disabled = lib
-                .cloud_panel(
-                    &profile,
-                    &api,
-                    &user,
-                    &app,
-                    CloudAction::AppPolicy { enabled: false },
-                )
-                .unwrap();
-            assert_eq!(disabled["personalAppEnabled"], false);
-            // Restore the personal switch out of process, as the Portal would.
-            api.user_data(server.parse().unwrap(), user.parse().unwrap())
-                .unwrap()
-                .app_policy(&app, true)
-                .unwrap();
-            let foreign = uuid::Uuid::new_v4().to_string();
-            lib.conn
-                .execute(
-                    "INSERT INTO cloud_local_owners VALUES(?,?,?,?)",
-                    params![
-                        payload.join("Save").to_string_lossy().to_ascii_lowercase(),
-                        profile.0,
-                        server,
-                        foreign
-                    ],
-                )
-                .unwrap();
-            assert!(lib.cloud_before_play(&profile, &release).unwrap().is_none());
-            lib.conn
-                .execute("DELETE FROM cloud_local_owners WHERE user=?", [foreign])
-                .unwrap();
-            if !send {
-                fs::remove_dir(payload.join("Save")).unwrap();
-                lib.sync(&profile, &api).unwrap();
-                assert_eq!(
-                    lib.conn
-                        .query_row("SELECT count(*) FROM cloud_bindings", [], |row| row
-                            .get::<_, usize>(0))
-                        .unwrap(),
-                    1
-                );
-            }
-        } else {
-            let group = report["groups"][0]["groupId"].as_str().unwrap().to_owned();
-            let scope = report["groups"][0]["scopeDigest"]
-                .as_str()
-                .unwrap()
-                .to_owned();
-            lib.cloud_panel(
-                &profile,
-                &api,
-                &user,
-                &app,
-                CloudAction::Enable {
-                    group: group.clone(),
-                    scope: scope.clone(),
-                },
-            )
-            .unwrap();
-            lib.cloud_panel(
-                &profile,
-                &api,
-                &user,
-                &app,
-                CloudAction::Import { group, scope },
-            )
-            .unwrap();
         }
         let play = lib.cloud_before_play(&profile, &release).unwrap().unwrap();
         fs::write(payload.join("Save/Save.tmp"), b"excluded scratch file").unwrap();
@@ -2015,7 +1999,7 @@ mod tests {
             let stream = crate::api::user_data::Stream {
                 app: &app,
                 group: "progress",
-                format: "slots-v1",
+                format: "data",
             };
             let head = group["head"]["id"].as_str().unwrap();
             let revision = store.revision(&stream, head).unwrap();
