@@ -43,6 +43,75 @@ impl PresentedFrame {
             })
     }
 
+    /// Bound all changed triangles in both frames, including removed geometry.
+    /// Untouched triangles must have identical vertices, clip, texture and order.
+    pub(super) fn damage(
+        &self,
+        size: [u32; 2],
+        scale: f32,
+        background: [f32; 4],
+        items: &[ClippedPrimitive],
+    ) -> Option<epaint::Rect> {
+        if self.size != Some(size) || self.scale != scale || self.background != background {
+            return None;
+        }
+        fn triangles(
+            items: &[ClippedPrimitive],
+        ) -> impl DoubleEndedIterator<Item = (epaint::Rect, TextureId, [epaint::Vertex; 3])> + Clone + '_
+        {
+            items.iter().flat_map(|item| {
+                let Primitive::Mesh(m) = &item.primitive else {
+                    unreachable!()
+                };
+                m.indices.chunks_exact(3).map(move |i| {
+                    (
+                        item.clip_rect,
+                        m.texture_id,
+                        [
+                            m.vertices[i[0] as usize],
+                            m.vertices[i[1] as usize],
+                            m.vertices[i[2] as usize],
+                        ],
+                    )
+                })
+            })
+        }
+        let mut old = triangles(&self.meshes);
+        let mut new = triangles(items);
+        let prefix = old
+            .clone()
+            .zip(new.clone())
+            .take_while(|(a, b)| a == b)
+            .count();
+        for _ in 0..prefix {
+            old.next();
+            new.next();
+        }
+        let suffix = old
+            .clone()
+            .rev()
+            .zip(new.clone().rev())
+            .take_while(|(a, b)| a == b)
+            .count();
+        for _ in 0..suffix {
+            old.next_back();
+            new.next_back();
+        }
+        let mut damage = epaint::Rect::NOTHING;
+        for (clip, _, vertices) in old.chain(new) {
+            let mut bounds = epaint::Rect::NOTHING;
+            for v in vertices {
+                bounds.extend_with(v.pos);
+            }
+            let rect = bounds.intersect(clip);
+            if rect.is_positive() {
+                damage = damage.union(rect);
+            }
+        }
+        // Pad for rasterization and rounding of egui's scissor coordinates.
+        damage.is_positive().then(|| damage.expand(2.0 / scale))
+    }
+
     pub(super) fn store(
         &mut self,
         size: [u32; 2],
@@ -96,6 +165,38 @@ mod tests {
         previous.clear();
         assert!(!previous.matches(size, 1.0, color, &[]));
     }
+    #[test]
+    fn hover_damage_includes_removed_and_inserted_triangles() {
+        let size = [1000, 1000];
+        let mesh = |x: f32| {
+            let mut m = Mesh::default();
+            for y in [0.0, 10.0, 900.0] {
+                m.add_colored_rect(
+                    Rect::from_min_size(
+                        epaint::emath::pos2(if y == 10.0 { x } else { 0.0 }, y),
+                        epaint::emath::vec2(5.0, 5.0),
+                    ),
+                    epaint::Color32::WHITE,
+                );
+            }
+            [ClippedPrimitive {
+                clip_rect: Rect::EVERYTHING,
+                primitive: Primitive::Mesh(m),
+            }]
+        };
+        let mut frame = PresentedFrame::default();
+        frame.store(size, 1.0, [0.0; 4], &mesh(20.0));
+        let new = mesh(40.0);
+        let r = frame.damage(size, 1.0, [0.0; 4], &new).unwrap();
+        assert!(
+            r.contains(epaint::emath::pos2(20.0, 10.0))
+                && r.contains(epaint::emath::pos2(45.0, 15.0))
+        );
+        assert!(r.max.y < 100.0);
+        frame.clear();
+        assert!(frame.damage(size, 1.0, [0.0; 4], &new).is_none());
+    }
+
     #[test]
     fn callback_or_external_texture_must_draw_again() {
         let mut item = ClippedPrimitive {

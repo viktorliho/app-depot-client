@@ -9,7 +9,7 @@ use core::num::NonZeroU32;
 use egui::{Context, ViewportId, ViewportIdMap, ViewportIdSet};
 use std::sync::Arc;
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 #[path = "presented_frame.rs"]
 mod presented_frame;
 
@@ -578,7 +578,9 @@ impl Painter {
         // Preserve a copy of the last frame on software adapters. Presentation
         // still acquires a real swapchain image even when the pixels can be reused.
         #[cfg(windows)]
-        let (mut cacheable, mut reuse_pixels) = (false, false);
+        let (mut cacheable, mut reuse_pixels, mut damage) = (false, false, None);
+        #[cfg(not(windows))]
+        let damage = None;
         #[cfg(windows)]
         {
             let single_root = viewport_id == ViewportId::ROOT && self.surfaces.len() == 1;
@@ -600,6 +602,14 @@ impl Painter {
                                 clear_color,
                                 clipped_primitives,
                             );
+                        if cacheable && !reuse_pixels && surface.previous_pixels.is_some() {
+                            damage = previous.damage(
+                                [surface.width, surface.height],
+                                pixels_per_point,
+                                clear_color,
+                                clipped_primitives,
+                            );
+                        }
                         if !reuse_pixels {
                             previous.clear();
                         }
@@ -821,10 +831,11 @@ impl Painter {
             // Forgetting the pass' lifetime means that we are no longer compile-time protected from
             // runtime errors caused by accessing the parent encoder before the render pass is dropped.
             // Since we don't pass it on to the renderer, we should be perfectly safe against this mistake here!
-            renderer.render(
+            renderer.render_region(
                 &mut render_pass.forget_lifetime(),
                 clipped_primitives,
                 &screen_descriptor,
+                damage,
             );
 
             if capture && let Some(capture_state) = &mut self.screen_capture_state {
@@ -862,11 +873,46 @@ impl Painter {
                 ));
             }
             if let Some(pixels) = &surface_state.previous_pixels {
-                encoder.copy_texture_to_texture(
-                    frame.texture.as_image_copy(),
-                    pixels.as_image_copy(),
-                    size,
-                );
+                if let Some(region) = damage {
+                    let rect = renderer::ScissorRect::new(
+                        &region,
+                        pixels_per_point,
+                        [size.width, size.height],
+                    );
+                    if rect.width > 0 && rect.height > 0 {
+                        let origin = wgpu::Origin3d {
+                            x: rect.x,
+                            y: rect.y,
+                            z: 0,
+                        };
+                        encoder.copy_texture_to_texture(
+                            wgpu::TexelCopyTextureInfo {
+                                origin,
+                                ..frame.texture.as_image_copy()
+                            },
+                            wgpu::TexelCopyTextureInfo {
+                                origin,
+                                ..pixels.as_image_copy()
+                            },
+                            wgpu::Extent3d {
+                                width: rect.width,
+                                height: rect.height,
+                                depth_or_array_layers: 1,
+                            },
+                        );
+                    }
+                    encoder.copy_texture_to_texture(
+                        pixels.as_image_copy(),
+                        frame.texture.as_image_copy(),
+                        size,
+                    );
+                } else {
+                    encoder.copy_texture_to_texture(
+                        frame.texture.as_image_copy(),
+                        pixels.as_image_copy(),
+                        size,
+                    );
+                }
             }
         }
 

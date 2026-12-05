@@ -509,6 +509,16 @@ impl Renderer {
         paint_jobs: &[epaint::ClippedPrimitive],
         screen_descriptor: &ScreenDescriptor,
     ) {
+        self.render_region(render_pass, paint_jobs, screen_descriptor, None);
+    }
+
+    pub(crate) fn render_region(
+        &self,
+        render_pass: &mut wgpu::RenderPass<'static>,
+        paint_jobs: &[epaint::ClippedPrimitive],
+        screen_descriptor: &ScreenDescriptor,
+        region: Option<epaint::Rect>,
+    ) {
         profiling::function_scope!();
 
         let pixels_per_point = screen_descriptor.pixels_per_point;
@@ -541,7 +551,8 @@ impl Renderer {
             }
 
             {
-                let rect = ScissorRect::new(clip_rect, pixels_per_point, size_in_pixels);
+                let clip_rect = region.map_or(*clip_rect, |r| r.intersect(*clip_rect));
+                let rect = ScissorRect::new(&clip_rect, pixels_per_point, size_in_pixels);
 
                 if rect.width == 0 || rect.height == 0 {
                     // Skip rendering zero-sized clip areas.
@@ -1222,15 +1233,19 @@ fn create_index_buffer(device: &wgpu::Device, size: u64) -> wgpu::Buffer {
 }
 
 /// A Rect in physical pixel space, used for setting clipping rectangles.
-struct ScissorRect {
-    x: u32,
-    y: u32,
-    width: u32,
-    height: u32,
+pub(crate) struct ScissorRect {
+    pub(crate) x: u32,
+    pub(crate) y: u32,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
 }
 
 impl ScissorRect {
-    fn new(clip_rect: &epaint::Rect, pixels_per_point: f32, target_size: [u32; 2]) -> Self {
+    pub(crate) fn new(
+        clip_rect: &epaint::Rect,
+        pixels_per_point: f32,
+        target_size: [u32; 2],
+    ) -> Self {
         // Transform clip rect to physical pixels:
         let clip_min_x = pixels_per_point * clip_rect.min.x;
         let clip_min_y = pixels_per_point * clip_rect.min.y;
