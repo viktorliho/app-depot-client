@@ -336,17 +336,29 @@ pub(crate) fn ensure_directory(path: &Path) -> io::Result<()> {
 
 /// Open an existing regular file for read, or exclusively create a new file for write.
 pub(crate) fn remove_reset_child(parent: &Path, name: &str) -> io::Result<()> {
-    let _ancestors = directory_chain(parent, false)?;
-    let path = parent.join(name);
-    let metadata = std::fs::symlink_metadata(&path)?;
-    if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return Err(invalid("redirected reset target"));
+    fn remove(parent: &File, path: &Path, name: &OsStr) -> io::Result<()> {
+        let metadata = std::fs::symlink_metadata(path)?;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(invalid("redirected reset target"));
+        }
+        let handle = if metadata.is_dir() {
+            let directory = open_removal_directory(parent, name)?;
+            for entry in std::fs::read_dir(path)? {
+                let entry = entry?;
+                remove(&directory, &entry.path(), &entry.file_name())?;
+            }
+            directory
+        } else {
+            open_removal_file(parent, name)?
+        };
+        delete_open_file(handle)
     }
-    if metadata.is_dir() {
-        std::fs::remove_dir_all(path)
-    } else {
-        std::fs::remove_file(path)
-    }
+    let ancestors = directory_chain(parent, false)?;
+    remove(
+        ancestors.last().unwrap(),
+        &parent.join(name),
+        OsStr::new(name),
+    )
 }
 
 pub(crate) fn regular_file(path: &Path, create: bool) -> io::Result<File> {

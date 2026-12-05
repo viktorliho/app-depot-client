@@ -341,6 +341,12 @@ mod tests {
         fs::create_dir_all(&shard).unwrap();
         let object = shard.join("ab".repeat(32));
         fs::write(&object, b"download").unwrap();
+        #[cfg(windows)]
+        {
+            let mut mode = fs::metadata(&object).unwrap().permissions();
+            mode.set_readonly(true);
+            fs::set_permissions(&object, mode).unwrap();
+        }
         let prefs = paths.metadata.join("desktop-preferences.json");
         fs::write(&prefs, b"{}").unwrap();
         reset(&paths, &mut secrets).unwrap();
