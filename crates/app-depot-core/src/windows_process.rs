@@ -48,6 +48,7 @@ pub fn supervisor_entrypoint() {
 
 pub struct WindowsChild {
     supervisor: Option<OwnedHandle>,
+    session: Option<crate::windows_supervisor::Session>,
     handle: OwnedHandle,
     id: u32,
 }
@@ -68,10 +69,18 @@ impl WindowsChild {
 
     fn wait_for(&self, timeout: u32) -> io::Result<Option<ExitStatus>> {
         if let Some(supervisor) = &self.supervisor {
-            match Self::exit_status(supervisor, timeout)? {
-                Some(status) if status.success() => {}
-                Some(_) => return Err(io::Error::other("Windows game session supervisor failed")),
-                None => return Ok(None),
+            let Some(status) = Self::exit_status(supervisor, timeout)? else {
+                return Ok(None);
+            };
+            if let Some(session) = &self.session {
+                while !session.finish_if_empty()? {
+                    if timeout == 0 {
+                        return Ok(None);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                }
+            } else if !status.success() {
+                return Err(io::Error::other("Windows game session supervisor failed"));
             }
         }
         Self::exit_status(&self.handle, timeout)
@@ -164,6 +173,7 @@ pub(crate) fn create_suspended(
         Suspended {
             child: Some(WindowsChild {
                 supervisor: None,
+                session: None,
                 handle: OwnedHandle::from_raw_handle(process.hProcess),
                 id: process.dwProcessId,
             }),
@@ -223,6 +233,7 @@ pub(crate) fn authorized_elevation(
     // SAFETY: SEE_MASK_NOCLOSEPROCESS transfers ownership of the returned handle.
     let mut child = WindowsChild {
         supervisor: None,
+        session: None,
         handle: unsafe { OwnedHandle::from_raw_handle(info.hProcess) },
         id: 0,
     };
@@ -328,6 +339,7 @@ pub(crate) fn is_running(id: u32, started: u64) -> io::Result<bool> {
     // SAFETY: successful OpenProcess returned ownership of raw.
     let process = WindowsChild {
         supervisor: None,
+        session: None,
         handle: unsafe { OwnedHandle::from_raw_handle(raw) },
         id,
     };
@@ -355,21 +367,22 @@ impl Library {
             [installation],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
+        if let Some(state) = crate::windows_supervisor::reconcile(
+            &self.conn,
+            installation,
+            false,
+            pid,
+            time.as_deref(),
+        )? {
+            return Ok(state);
+        }
         Ok(self::process_state(pid, time.as_deref()))
     }
 
     /// Managed launch occupancy. Future removal callers must hold the lifecycle lock
     /// across this query and their state change.
     pub fn windows_installation_occupancy(&self, id: &str) -> Result<ProcessState, LibraryError> {
-        let record: Option<String> = self.conn.query_row(
-            "SELECT process_start FROM installations WHERE id=?1",
-            [id],
-            |row| row.get(0),
-        )?;
-        Ok(crate::windows_supervisor::occupancy(
-            record.as_deref(),
-            self.windows_process_state(id)?,
-        ))
+        self.stored_occupancy(id, false)
     }
 
     pub fn windows_active_processes(&self) -> Result<Vec<(String, ProcessState)>, LibraryError> {
@@ -445,7 +458,7 @@ impl Library {
             prior.as_deref(),
             false,
         );
-        let (record, _job, supervisor) = match record {
+        let (record, job, supervisor) = match record {
             Ok((record, job, supervisor)) => (record, Some(job), Some(supervisor)),
             Err(_) => (format!("windows:{start}"), None, None),
         };
@@ -456,6 +469,15 @@ impl Library {
             return Err(LibraryError::Invalid("could not persist launch identity".into()));
         }
         let mut child = initial.resume()?;
+        child.session = job.map(|job| {
+            crate::windows_supervisor::Session::new(
+                job,
+                &self.paths,
+                install.id.clone(),
+                false,
+                record,
+            )
+        });
         child.supervisor = supervisor;
         Ok(child)
     }
@@ -464,12 +486,28 @@ impl Library {
         &self,
         id: &str,
     ) -> Result<ProcessState, LibraryError> {
-        let (pid, record): (Option<i64>, Option<String>) = self.conn.query_row(
-            "SELECT process_id,process_start FROM installation_generations WHERE id=?1",
-            [id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
-        if pid.is_none() && record.is_none() {
+        self.stored_occupancy(id, true)
+    }
+
+    fn stored_occupancy(&self, id: &str, generation: bool) -> Result<ProcessState, LibraryError> {
+        let query = if generation {
+            "SELECT process_id,process_start FROM installation_generations WHERE id=?1"
+        } else {
+            "SELECT process_id,process_start FROM installations WHERE id=?1"
+        };
+        let (pid, record): (Option<i64>, Option<String>) =
+            self.conn
+                .query_row(query, [id], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        if let Some(state) = crate::windows_supervisor::reconcile(
+            &self.conn,
+            id,
+            generation,
+            pid,
+            record.as_deref(),
+        )? {
+            return Ok(state);
+        }
+        if generation && pid.is_none() && record.is_none() {
             return Ok(ProcessState::Idle);
         }
         Ok(crate::windows_supervisor::occupancy(
@@ -537,7 +575,7 @@ impl Library {
         }
         let (pid, start) = initial.identity()?;
         // A new Standard generation requires a live supervisor before executing.
-        let (record, _job, supervisor) = crate::windows_supervisor::prepare(
+        let (record, job, supervisor) = crate::windows_supervisor::prepare(
             &self.paths,
             &g.id,
             &initial,
@@ -552,6 +590,13 @@ impl Library {
             return Err(LibraryError::Invalid("could not persist generation launch identity".into()));
         }
         let mut child = initial.resume()?;
+        child.session = Some(crate::windows_supervisor::Session::new(
+            job,
+            &self.paths,
+            g.id.clone(),
+            true,
+            record,
+        ));
         child.supervisor = Some(supervisor);
         Ok(child)
     }
@@ -588,6 +633,16 @@ pub(crate) fn active_processes(
         )?;
     let rows = statement.query_map([], |row| {
         let time: Option<String> = row.get(2)?;
+        let id: String = row.get(0)?;
+        if let Some(state) = crate::windows_supervisor::reconcile(
+            conn,
+            &id,
+            row.get(3)?,
+            row.get(1)?,
+            time.as_deref(),
+        )? {
+            return Ok((id, state));
+        }
         let state = process_state(row.get(1)?, time.as_deref());
         let state = if row.get::<_, bool>(3)? {
             crate::windows_supervisor::occupancy(time.as_deref(), state)
@@ -653,6 +708,79 @@ mod tests {
             process_state(None, Some("windows:pending")),
             ProcessState::Unknown
         );
+    }
+    #[test]
+    fn interrupted_watcher_waits_for_the_owned_job_and_finishes_the_record() {
+        let cwd = std::env::current_dir().unwrap();
+        if cwd.join("session-fixture").is_file() {
+            for _ in 0..200 {
+                if cwd.join("exit").is_file() {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            panic!("Timed out waiting for fixture release");
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let paths = crate::library::LibraryPaths {
+            metadata: root.to_owned(),
+            content: root.to_owned(),
+        };
+        let db = rusqlite::Connection::open(root.join("library.sqlite")).unwrap();
+        db.execute_batch("CREATE TABLE installation_generations(id TEXT PRIMARY KEY,process_id INTEGER,process_start TEXT)").unwrap();
+        std::fs::write(root.join("session-fixture"), b"").unwrap();
+        let args = ["--exact".into(), "windows_process::tests::interrupted_watcher_waits_for_the_owned_job_and_finishes_the_record".into()];
+        let suspended = create_suspended(&std::env::current_exe().unwrap(), root, &args).unwrap();
+        let (pid, time) = suspended.identity().unwrap();
+        let nonce = uuid::Uuid::new_v4();
+        let job = new_job(nonce, &suspended).unwrap();
+        let mut watcher = std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "exit 1"])
+            .spawn()
+            .unwrap();
+        let watcher_time = creation_time(watcher.as_raw_handle()).unwrap();
+        let record = format!(
+            "windows:sv1:{time}:{nonce}:{}:{watcher_time}:0",
+            watcher.id()
+        );
+        db.execute(
+            "INSERT INTO installation_generations VALUES('fixture',?1,?2)",
+            params![pid, record],
+        )
+        .unwrap();
+        assert!(!watcher.wait().unwrap().success());
+        let mut child = suspended.resume().unwrap();
+        child.supervisor = Some(watcher.into());
+        child.session = Some(crate::windows_supervisor::Session::new(
+            job,
+            &paths,
+            "fixture".into(),
+            true,
+            record.clone(),
+        ));
+        assert!(child.try_wait().unwrap().is_none());
+        assert_eq!(
+            crate::windows_supervisor::reconcile(
+                &db,
+                "fixture",
+                true,
+                Some(pid.into()),
+                Some(&record)
+            )
+            .unwrap(),
+            Some(ProcessState::Running)
+        );
+        std::fs::write(root.join("exit"), b"").unwrap();
+        assert!(child.wait().unwrap().success());
+        let finished: (Option<u32>, String) = db
+            .query_row(
+                "SELECT process_id,process_start FROM installation_generations",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(finished, (None, format!("windows:sv1:exited:{nonce}:0")));
     }
     use crate::windows_supervisor::{job_active, new_job};
     #[test]

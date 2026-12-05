@@ -203,16 +203,10 @@ fn supervise(
     // SAFETY: this pseudo-handle refers to the current authenticated helper.
     let started =
         creation_time(unsafe { windows_sys::Win32::System::Threading::GetCurrentProcess() })?;
-    let (read, update) = if generation {
-        (
-            "SELECT process_start FROM installation_generations WHERE id=?1",
-            "UPDATE installation_generations SET process_id=NULL,process_start=?2 WHERE id=?1 AND process_start=?3",
-        )
+    let read = if generation {
+        "SELECT process_start FROM installation_generations WHERE id=?1"
     } else {
-        (
-            "SELECT process_start FROM installations WHERE id=?1",
-            "UPDATE installations SET process_id=NULL,process_start=?2 WHERE id=?1 AND process_start=?3",
-        )
+        "SELECT process_start FROM installations WHERE id=?1"
     };
     let record: Option<String> = library
         .conn
@@ -224,22 +218,133 @@ fn supervise(
         && launch.supervisor == std::process::id()
         && launch.supervisor_started == started
     {
-        library
-            .conn
-            .execute(
-                update,
-                params![
-                    installation,
-                    format!("{EXITED}{nonce}:{}", u8::from(launch.untracked)),
-                    record
-                ],
-            )
+        finish(&library.conn, installation, generation, &record, &launch)
             .map_err(io::Error::other)?;
     }
     Ok(())
 }
 
+/// The launching client retains a second job handle until wait completes.
+/// If the watcher is interrupted it can still wait for every descendant and
+/// emit the same conditional completion record before post-exit capture.
+pub(crate) struct Session {
+    job: OwnedHandle,
+    database: PathBuf,
+    installation: String,
+    generation: bool,
+    record: String,
+}
+
+impl Session {
+    pub(crate) fn new(
+        job: OwnedHandle,
+        paths: &LibraryPaths,
+        installation: String,
+        generation: bool,
+        record: String,
+    ) -> Self {
+        Self {
+            job,
+            database: paths.metadata.join("library.sqlite"),
+            installation,
+            generation,
+            record,
+        }
+    }
+    pub(crate) fn finish_if_empty(&self) -> io::Result<bool> {
+        if active(&self.job)? {
+            return Ok(false);
+        }
+        let launch = live_record(&self.record)
+            .ok_or_else(|| io::Error::other("Invalid session identity"))?;
+        let conn = rusqlite::Connection::open_with_flags(
+            &self.database,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+        )
+        .map_err(io::Error::other)?;
+        finish(
+            &conn,
+            &self.installation,
+            self.generation,
+            &self.record,
+            &launch,
+        )
+        .map_err(io::Error::other)?;
+        Ok(true)
+    }
+}
+
+fn finish(
+    conn: &rusqlite::Connection,
+    id: &str,
+    generation: bool,
+    record: &str,
+    launch: &LiveRecord,
+) -> rusqlite::Result<usize> {
+    let update = if generation {
+        "UPDATE installation_generations SET process_id=NULL,process_start=?2 WHERE id=?1 AND process_start=?3"
+    } else {
+        "UPDATE installations SET process_id=NULL,process_start=?2 WHERE id=?1 AND process_start=?3"
+    };
+    conn.execute(
+        update,
+        params![
+            id,
+            format!("{EXITED}{}:{}", launch.job, u8::from(launch.untracked)),
+            record
+        ],
+    )
+}
+
+/// Only the exact supervised launch may be retired. Losing the last job handle
+/// removes its name even when detached descendants remain alive.
+pub(crate) fn reconcile(
+    conn: &rusqlite::Connection,
+    id: &str,
+    generation: bool,
+    pid: Option<i64>,
+    record: Option<&str>,
+) -> rusqlite::Result<Option<ProcessState>> {
+    let Some((record, launch)) = record.and_then(|r| live_record(r).map(|launch| (r, launch)))
+    else {
+        return Ok(None);
+    };
+    let Some(pid) = pid.and_then(|p| u32::try_from(p).ok()).filter(|p| *p != 0) else {
+        return Ok(Some(ProcessState::Unknown));
+    };
+    let done = match job_active(launch.job) {
+        Ok(Some(true)) => return Ok(Some(ProcessState::Running)),
+        Ok(Some(false)) => {
+            matches!(
+                is_running(launch.supervisor, launch.supervisor_started),
+                Ok(true)
+            ) && matches!(is_running(pid, launch.primary_started), Ok(false))
+        }
+        Ok(None) => {
+            matches!(is_running(pid, launch.primary_started), Ok(false))
+                && matches!(
+                    is_running(launch.supervisor, launch.supervisor_started),
+                    Ok(false)
+                )
+                && boot::predates_boot(launch.primary_started.max(launch.supervisor_started))
+        }
+        Err(_) => false,
+    };
+    if done && finish(conn, id, generation, record, &launch)? == 1 {
+        return Ok(Some(if launch.untracked {
+            ProcessState::Unknown
+        } else {
+            ProcessState::Idle
+        }));
+    }
+    Ok(Some(ProcessState::Unknown))
+}
+
+#[path = "windows_boot.rs"]
+mod boot;
+
 struct LiveRecord {
+    primary_started: u64,
     job: Uuid,
     supervisor: u32,
     supervisor_started: u64,
@@ -248,7 +353,7 @@ struct LiveRecord {
 
 fn live_record(record: &str) -> Option<LiveRecord> {
     let mut fields = record.strip_prefix(PREFIX)?.split(':');
-    fields.next()?.parse::<u64>().ok()?;
+    let primary_started = fields.next()?.parse::<u64>().ok()?;
     let job = Uuid::parse_str(fields.next()?).ok()?;
     let supervisor = fields.next()?.parse().ok()?;
     let supervisor_started = fields.next()?.parse().ok()?;
@@ -257,12 +362,14 @@ fn live_record(record: &str) -> Option<LiveRecord> {
         "1" => true,
         _ => return None,
     };
-    (supervisor != 0 && fields.next().is_none()).then_some(LiveRecord {
-        job,
-        supervisor,
-        supervisor_started,
-        untracked,
-    })
+    (primary_started != 0 && supervisor_started != 0 && supervisor != 0 && fields.next().is_none())
+        .then_some(LiveRecord {
+            primary_started,
+            job,
+            supervisor,
+            supervisor_started,
+            untracked,
+        })
 }
 
 fn exited_record(record: &str) -> Option<bool> {
@@ -283,21 +390,8 @@ pub(crate) fn play_state(record: &str) -> Option<ProcessState> {
     if exited_record(record).is_some() {
         return Some(ProcessState::Idle);
     }
-    if !record.starts_with(PREFIX) {
-        return None;
-    }
-    Some(
-        match live_record(record).and_then(|launch| {
-            if is_running(launch.supervisor, launch.supervisor_started).ok()? {
-                job_active(launch.job).ok().flatten()
-            } else {
-                None
-            }
-        }) {
-            Some(true) => ProcessState::Running,
-            _ => ProcessState::Unknown,
-        },
-    )
+    // Valid live records go through reconcile with the persisted PID.
+    record.starts_with(PREFIX).then_some(ProcessState::Unknown)
 }
 
 pub(crate) fn occupancy(record: Option<&str>, state: ProcessState) -> ProcessState {

@@ -1858,7 +1858,12 @@ mod tests {
         {
             return;
         }
-        assert_eq!(fs::read("Save/fixture.sav").unwrap(), b"original");
+        assert_eq!(
+            fs::read("Save/fixture.sav").unwrap(),
+            std::env::var("DEPOT_FIXTURE_EXPECTED_SLOT")
+                .unwrap()
+                .as_bytes()
+        );
         // The launcher deliberately exits before the synthetic game writes its checkpoint.
         #[allow(clippy::zombie_processes)]
         let _game = std::process::Command::new(std::env::current_exe().unwrap())
@@ -1970,26 +1975,35 @@ mod tests {
                 continue;
             }
             assert_eq!(Some(&group["head"]["id"]), first_head.as_ref());
-            let child = std::process::Command::new(setting("CLI"))
-                .env("DEPOT_FIXTURE_DESCENDANT", "1")
-                .arg("--library-data")
-                .arg(paths.metadata)
-                .arg("--library-content")
-                .arg(paths.content)
-                .args([
-                    "--allow-insecure-http",
-                    "--profile",
-                    &profile.0,
-                    "launch",
-                    "play",
-                    &release,
-                    binary["associationId"].as_str().unwrap(),
-                    "run",
-                ])
-                .status()
-                .unwrap();
-            assert!(child.success());
+            let launch = |expected: &str| {
+                std::process::Command::new(setting("CLI"))
+                    .env("DEPOT_FIXTURE_EXPECTED_SLOT", expected)
+                    .env("DEPOT_FIXTURE_DESCENDANT", "1")
+                    .arg("--library-data")
+                    .arg(&paths.metadata)
+                    .arg("--library-content")
+                    .arg(&paths.content)
+                    .args([
+                        "--allow-insecure-http",
+                        "--profile",
+                        &profile.0,
+                        "launch",
+                        "play",
+                        &release,
+                        binary["associationId"].as_str().unwrap(),
+                        "run",
+                    ])
+                    .status()
+                    .unwrap()
+            };
+            assert!(launch("original").success());
             assert_eq!(fs::read(&slot).unwrap(), b"descendant checkpoint");
+            assert_eq!(
+                lib.windows_generation_occupancy(&install.generations[0].id)
+                    .unwrap(),
+                crate::windows_process::ProcessState::Idle
+            );
+            assert!(launch("descendant checkpoint").success());
             let panel = inspect(&mut lib);
             let group = &panel["groups"][0];
             assert_eq!(group["history"].as_array().unwrap().len(), 2);
@@ -3314,6 +3328,34 @@ mod tests {
             lib.play_declared(&profile, &release, &association, "fixture", &revision)
                 .is_err()
         );
+        // The PIDs now identify other processes. Both creation times predate
+        // this boot, so reopening the library can retire only the old launch.
+        let nonce = uuid::Uuid::new_v4();
+        let reused = std::process::id();
+        lib.conn
+            .execute(
+                "UPDATE installation_generations SET process_id=?2,process_start=?3 WHERE id=?1",
+                params![
+                    first_id,
+                    reused,
+                    format!("windows:sv1:1:{nonce}:{reused}:2:0")
+                ],
+            )
+            .unwrap();
+        let mut lib = Library::open(lib.paths.clone()).unwrap();
+        assert_eq!(
+            lib.launch_candidates(&profile, &release).unwrap()[0].status,
+            "Ready"
+        );
+        let finished: (Option<u32>, String) = lib
+            .conn
+            .query_row(
+                "SELECT process_id,process_start FROM installation_generations WHERE id=?1",
+                [&first_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(finished, (None, format!("windows:sv1:exited:{nonce}:0")));
         lib.conn
             .execute(
                 "UPDATE installation_generations SET process_start='windows:pending' WHERE id=?1",

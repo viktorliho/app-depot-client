@@ -232,6 +232,40 @@ mod tests {
     }
 
     #[test]
+    fn ladder_slots_round_trip_between_initialized_native_files() {
+        let mut linux = b"; local Linux binding\n[Controls]\nFire=Space\n[UTMenu.SlotWindow]\nSaves[0]=level-two\nSaves[4]=last-slot\n".to_vec();
+        let local = b"\xef\xbb\xbf; Windows settings\r\n[Controls]\r\nFire=Mouse1\r\n";
+        let mut windows = local.to_vec();
+        let transfer = |from: &[u8], to: &mut Vec<u8>| {
+            for index in 0..5 {
+                let key = format!("Saves[{index}]");
+                let property = Scalar {
+                    section: "UTMenu.SlotWindow",
+                    key: &key,
+                    ..slot()
+                };
+                *to = property.patch(to, property.read(from).unwrap()).unwrap();
+            }
+        };
+        transfer(&linux, &mut windows);
+        assert!(windows.starts_with(local));
+        let appended = std::str::from_utf8(&windows[local.len()..]).unwrap();
+        let mut lines = appended.split_terminator("\r\n");
+        assert_eq!(lines.next(), Some("[UTMenu.SlotWindow]"));
+        let mut slots: Vec<_> = lines.collect();
+        slots.sort_unstable();
+        assert_eq!(slots, ["Saves[0]=level-two", "Saves[4]=last-slot"]);
+        let first = Scalar {
+            section: "UTMenu.SlotWindow",
+            key: "Saves[0]",
+            ..slot()
+        };
+        windows = first.patch(&windows, Some(b"level-three")).unwrap();
+        transfer(&windows, &mut linux);
+        assert_eq!(linux, b"; local Linux binding\n[Controls]\nFire=Space\n[UTMenu.SlotWindow]\nSaves[0]=level-three\nSaves[4]=last-slot\n");
+    }
+
+    #[test]
     fn rejects_ambiguities_without_modifying_input() {
         for ini in [
             "[Slots]\nSlot[0]=a\nslot[0]=b",
