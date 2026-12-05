@@ -579,6 +579,30 @@ fn process_state(pid: Option<i64>, time: Option<&str>) -> ProcessState {
     }
 }
 
+pub(crate) fn active_processes(
+    conn: &rusqlite::Connection,
+) -> Result<Vec<(String, ProcessState)>, LibraryError> {
+    let mut statement = conn.prepare(
+            "SELECT id,process_id,process_start,0 FROM installations WHERE process_id IS NOT NULL OR process_start IS NOT NULL
+             UNION ALL SELECT id,process_id,process_start,1 FROM installation_generations WHERE process_id IS NOT NULL OR process_start IS NOT NULL ORDER BY id",
+        )?;
+    let rows = statement.query_map([], |row| {
+        let time: Option<String> = row.get(2)?;
+        let state = process_state(row.get(1)?, time.as_deref());
+        let state = if row.get::<_, bool>(3)? {
+            crate::windows_supervisor::occupancy(time.as_deref(), state)
+        } else {
+            state
+        };
+        Ok((row.get(0)?, state))
+    })?;
+    Ok(rows
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .filter(|(_, state)| *state != ProcessState::Idle)
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -718,28 +742,4 @@ mod tests {
         assert_eq!(result_held, Some(true));
         assert_ne!(result_after_close, Some(false));
     }
-}
-
-pub(crate) fn active_processes(
-    conn: &rusqlite::Connection,
-) -> Result<Vec<(String, ProcessState)>, LibraryError> {
-    let mut statement = conn.prepare(
-            "SELECT id,process_id,process_start,0 FROM installations WHERE process_id IS NOT NULL OR process_start IS NOT NULL
-             UNION ALL SELECT id,process_id,process_start,1 FROM installation_generations WHERE process_id IS NOT NULL OR process_start IS NOT NULL ORDER BY id",
-        )?;
-    let rows = statement.query_map([], |row| {
-        let time: Option<String> = row.get(2)?;
-        let state = process_state(row.get(1)?, time.as_deref());
-        let state = if row.get::<_, bool>(3)? {
-            crate::windows_supervisor::occupancy(time.as_deref(), state)
-        } else {
-            state
-        };
-        Ok((row.get(0)?, state))
-    })?;
-    Ok(rows
-        .collect::<Result<Vec<_>, _>>()?
-        .into_iter()
-        .filter(|(_, state)| *state != ProcessState::Idle)
-        .collect())
 }
