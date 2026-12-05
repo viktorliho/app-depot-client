@@ -2575,14 +2575,14 @@ impl Desktop {
                 if worker::WINDOWS_INSTALL_ONLY {
                     ui.label("Windows profiles and catalog data default to %LOCALAPPDATA%\\app-depot-client.");
                     ui.label(format!("Current location: {}", self.snapshot.library_data.display()));
-                    ui.label("Storage management is unavailable in this Windows build.");
-                    return;
+                } else {
+                    ui.label("New Linux libraries are stored in ~/.appdepot. Existing libraries remain where they are until you explicitly migrate them.");
+                    ui.add_space(12.0);
+                    ui.label(RichText::new(format!("Current location: {}",self.snapshot.library_data.display())).size(14.0).color(design::palette(ui).muted));
                 }
-                ui.label("New Linux libraries are stored in ~/.appdepot. Existing libraries remain where they are until you explicitly migrate them.");
-                ui.add_space(12.0);
-                ui.label(RichText::new(format!("Current location: {}",self.snapshot.library_data.display())).size(14.0).color(design::palette(ui).muted));
                 ui.add_space(10.0);
                 if ui.button("Reset App Depot…").clicked(){self.confirmation=Some(Confirmation::Reset);}
+                if worker::WINDOWS_INSTALL_ONLY { return; }
                 if ui.button("Refresh storage usage").clicked(){self.send(Command::StorageUsage);}
                 if let Some(usage)=&self.storage_usage {
                     ui.label(RichText::new("Logical storage by purpose").strong());
