@@ -13,7 +13,7 @@ import sqlite3
 import subprocess
 import tempfile
 import time
-from urllib.request import ProxyHandler, build_opener
+from urllib.request import ProxyHandler, Request, build_opener
 
 from verify_first_play import request, set_with_etag, wait_ready
 
@@ -107,6 +107,12 @@ def run(server_bin, client_bin, root):
         api("PUT",path+"/files/"+uploaded["file"]["fileId"],payload,alice,
             **{"Content-Type":"application/octet-stream","Content-Range":f"bytes 0-{len(payload)-1}/{len(payload)}"})
         artifact=api("POST",path+"/finalize",token=alice,**{"Idempotency-Key":"transfer-commit"})
+        release_path = "/releases/" + artifact["releaseId"]
+        with opener.open(Request(origin + "/api/v1" + release_path,
+                                 headers={"Authorization": "Bearer " + alice}), timeout=10) as response:
+            etag = response.headers["ETag"]
+        api("POST", release_path + "/publish", token=alice,
+            **{"If-Match": etag, "Idempotency-Key": "publish-private"})
         alice_id = sign("alice")
         assert names(sync()) == {"Alice private","Private download"}
         credentials = root / ".app-depot-device-credentials"
@@ -123,7 +129,8 @@ def run(server_bin, client_bin, root):
         cli("decky", "private-library", profile, success=False)
         entry.unlink()
         saved.rename(entry)
-        assert all(not row["publicShortcut"] for row in cli("decky","catalog",profile))
+        assert names(row for row in cli("decky","catalog",profile) if row["shortcutEligible"]) == {"Private download"}
+        assert cli("decky","shortcut-name",profile,artifact["appId"]) == "Private download"
         cli("decky","preference",profile,alice_id,alice_app,"true","true")
         assert api("GET","/me/library/preferences",token=alice)["items"] == [
             {"appId":alice_app,"favorite":True,"hidden":True}]
@@ -141,6 +148,8 @@ def run(server_bin, client_bin, root):
             assert paused["state"]=="Paused" and paused["progress"]>0
         assert cli("decky","catalog",profile)==[]
         assert names(sync())=={"Bob private"}
+        assert cli("decky","shortcut-name",profile,artifact["appId"]) is None
+        cli("decky","play",profile,artifact["appId"],success=False)
         cli("decky","preference",profile,alice_id,alice_app,"false","false",success=False)
         assert not cli(*dl,"jobs")
         cli(*dl,"resume",paused["id"],success=False)

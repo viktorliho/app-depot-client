@@ -4,7 +4,7 @@ import { artwork, pendingCleanupIssues, reconcile, steamId } from './steam.ts';
 import type { Bridge, CatalogApp, Plan } from './steam.ts';
 
 const app = (id: string, name: string): CatalogApp =>
-  ({ id, name, stale: false, publicShortcut: true, downloaded: false, installations: [] });
+  ({ id, name, stale: false, shortcutEligible: true, downloaded: false, installations: [] });
 const wait = async () => {};
 
 test('Steam account parsing preserves the 32-bit account number', () => {
@@ -14,7 +14,7 @@ test('Steam account parsing preserves the 32-bit account number', () => {
 });
 
 test('create acknowledges the actual ID, rechecks, renames and leaves foreign entries out', async () => {
-  const rows = [app('one', 'Same'), app('two', 'Same'), { ...app('private', 'Private name'), publicShortcut: false }];
+  const rows = [app('one', 'Same'), app('two', 'Same'), { ...app('draft', 'Draft title'), shortcutEligible: false }];
   const bound = new Map<string, { id: number; name: string }>();
   let number = 0x80000004;
   let adds = 0;
@@ -54,13 +54,20 @@ test('create acknowledges the actual ID, rechecks, renames and leaves foreign en
       mutations.push(`${id}/${name}`);
     },
   };
+  assert.deepEqual(await reconcile(bridge, steam, () => '123', 'first', [], wait), []);
+  assert.ok((await reconcile(bridge, {}, () => '123', 'first', rows, wait)).length);
+  assert.equal(adds, 0);
   for (const profile of ['first', 'first', 'second']) {
     assert.deepEqual(await reconcile(bridge, steam, () => '123', profile, rows, wait), []);
   }
   assert.equal(adds, 4);
   assert.deepEqual(await reconcile(bridge, steam, () => '123', 'first', [app('one', 'New')], wait), []);
   assert.deepEqual(mutations, ['2147483652/New']);
-  assert.equal(adds, 4);
+  const published = app('published-later', 'Same');
+  for (let i = 0; i < 2; i++) {
+    assert.deepEqual(await reconcile(bridge, steam, () => '123', 'first', [published], wait), []);
+  }
+  assert.equal(adds, 5);
 });
 
 test('pending readback and account changes never trigger a second creation', async () => {

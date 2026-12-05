@@ -1220,6 +1220,7 @@ mod coordinator {
             association: &str,
             entry: &str,
             revision: &str,
+            library_path: impl FnOnce(&str) -> Option<std::ffi::OsString>,
         ) -> Result<Child, LibraryError> {
             let g = self.active_release_generation(profile, release)?;
             let c = self
@@ -1262,7 +1263,7 @@ mod coordinator {
                     .command(&bound.data, &target, &cwd, &c.arguments)
                     .spawn()?
             } else {
-                c.spawn()?
+                c.spawn_with_library_path(library_path(&plan.platform).as_deref())?
             };
             let record = (|| -> Result<(), LibraryError> {
                 let start = process_start(child.id())?.unwrap_or_default();
@@ -2103,6 +2104,7 @@ mod tests {
                 file["associationId"].as_str().unwrap(),
                 "run",
                 g,
+                |_| None,
             )
             .unwrap();
         assert!(child.wait().unwrap().success());
@@ -2308,6 +2310,100 @@ mod tests {
                     .join(filename),
             ));
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn clean_install_resolves_native_dependencies_in_the_child_runtime() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::write(root.join("fixture.c"), "int fixture(void) { return 0; }").unwrap();
+        fs::write(
+            root.join("main.c"),
+            "int fixture(void); int main(void) { return fixture(); }",
+        )
+        .unwrap();
+        for args in [
+            &[
+                "-shared",
+                "-fPIC",
+                "fixture.c",
+                "-o",
+                "libdepot_test_fixture.so",
+            ][..],
+            &["main.c", "-L.", "-ldepot_test_fixture", "-o", "game"],
+        ] {
+            assert!(
+                std::process::Command::new("cc")
+                    .args(args)
+                    .current_dir(root)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let mut lib = Library::open(LibraryPaths {
+            metadata: root.join("meta"),
+            content: root.join("content"),
+        })
+        .unwrap();
+        let profile = lib
+            .add_profile("clean", "http://localhost:8787", false)
+            .unwrap()
+            .id;
+        let app = id();
+        let release = id();
+        lib.conn
+            .execute(
+                "INSERT INTO apps VALUES(?1,?2,'{}',0)",
+                params![profile.0, app],
+            )
+            .unwrap();
+        lib.conn
+            .execute(
+                "INSERT INTO releases VALUES(?1,?2,?3,'{}',0)",
+                params![profile.0, release, app],
+            )
+            .unwrap();
+        let file = source(
+            &lib,
+            &profile,
+            &release,
+            &fs::read(root.join("game")).unwrap(),
+            false,
+        );
+        let platform = crate::launch::host().unwrap();
+        let plan = json!({"version":1,"appId":app,"releaseId":release,"revisionId":id(),"platform":platform,
+            "selections":{},"unresolved":[],"files":{"bin/game":file},"directories":["bin"],"prerequisites":[],
+            "launch":{"method":"NativePortableV1","associationId":file["associationId"],"entryPointId":"game",
+            "revisionId":id(),"path":"bin/game","workingDirectory":"bin","arguments":[]}});
+        let plan_id = save(&lib, &profile, &plan);
+        let generation = lib
+            .install_saved_plan(&profile, &plan_id, None)
+            .unwrap()
+            .active_generation
+            .unwrap();
+        let association = file["associationId"].as_str().unwrap();
+        let failed = lib
+            .play_declared(&profile, &release, association, "game", &generation)
+            .unwrap()
+            .wait()
+            .unwrap();
+        assert_eq!(failed.code(), Some(127));
+        let mut game = lib
+            .play_declared_with_library_path(
+                &profile,
+                &release,
+                association,
+                "game",
+                &generation,
+                |selected| {
+                    assert_eq!(selected, platform);
+                    Some(root.as_os_str().to_owned())
+                },
+            )
+            .unwrap();
+        assert!(game.wait().unwrap().success());
     }
 
     #[cfg(target_os = "linux")]

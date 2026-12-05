@@ -1,4 +1,4 @@
-//! Existing host runtimes for Windows applications. Discovery only reads Steam metadata.
+//! Installed host runtimes for Windows applications and native Steam Linux libraries.
 use std::{
     env, fs,
     path::{Path, PathBuf},
@@ -113,6 +113,68 @@ fn values(file: &Path, key: &str) -> Vec<String> {
         .collect()
 }
 
+fn steam_libraries(home: &Path, data: &Path) -> Option<(PathBuf, Vec<PathBuf>)> {
+    let steam = [data.join("Steam"), home.join(".steam/steam")]
+        .into_iter()
+        .find(|root| root.join("steamapps").is_dir())?;
+    let mut libraries = vec![steam.join("steamapps")];
+    libraries.extend(
+        values(&steam.join("steamapps/libraryfolders.vdf"), "path")
+            .into_iter()
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .map(|p| p.join("steamapps")),
+    );
+    Some((steam, libraries))
+}
+
+fn steam_tool_file(library: &Path, id: &str, relative: &str) -> Option<PathBuf> {
+    values(&library.join(format!("appmanifest_{id}.acf")), "installdir")
+        .into_iter()
+        .filter(|s| Path::new(s).file_name() == Some(s.as_ref()))
+        .map(|s| library.join("common").join(s).join(relative))
+        .find(|p| p.is_file())
+}
+
+/// Ask the installed Steam Linux Runtime 1.0 (scout) for its host-first search order.
+/// The native child keeps its declared executable, cwd and arguments.
+#[cfg(target_os = "linux")]
+pub fn steam_native_library_path(platform: &str) -> Option<std::ffi::OsString> {
+    if platform != "linux/x86" {
+        return None;
+    }
+    let home = PathBuf::from(env::var_os("HOME")?);
+    let data = env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".local/share"));
+    let (_, libraries) = steam_libraries(&home, &data)?;
+    let script = libraries
+        .iter()
+        .find_map(|lib| steam_tool_file(lib, "1070560", "steam-runtime/run.sh"))?;
+    scout_library_path(&script, &home)
+}
+
+#[cfg(target_os = "linux")]
+fn scout_library_path(script: &Path, home: &Path) -> Option<std::ffi::OsString> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut command = Command::new(script);
+    command
+        .env_clear()
+        .env("HOME", home)
+        .env("PATH", "/usr/bin:/bin");
+    if let Some(path) = env::var_os("LD_LIBRARY_PATH") {
+        let absolute = env::split_paths(&path).filter(|p| p.is_absolute());
+        command.env("LD_LIBRARY_PATH", env::join_paths(absolute).ok()?);
+    }
+    let output = command
+        .arg("--print-steam-runtime-library-paths")
+        .output()
+        .ok()?;
+    let path = std::ffi::OsStr::from_bytes(output.stdout.strip_suffix(b"\n")?);
+    (output.status.success() && !path.is_empty() && env::split_paths(path).all(|p| p.is_absolute()))
+        .then(|| path.to_owned())
+}
+
 pub fn discover() -> Vec<Runtime> {
     let mut runtimes = Vec::new();
     let home = env::var_os("HOME").map(PathBuf::from);
@@ -131,16 +193,7 @@ pub fn discover() -> Vec<Runtime> {
                     .map(Runtime::Wine),
             );
         }
-        if let Some(steam) = [data.join("Steam"), home.join(".steam/steam")]
-            .into_iter()
-            .find(|root| root.join("steamapps").is_dir())
-        {
-            let mut libraries = vec![steam.join("steamapps")];
-            libraries.extend(
-                values(&steam.join("steamapps/libraryfolders.vdf"), "path")
-                    .into_iter()
-                    .map(|p| PathBuf::from(p).join("steamapps")),
-            );
+        if let Some((steam, libraries)) = steam_libraries(&home, &data) {
             let dirs = libraries
                 .iter()
                 .map(|lib| lib.join("common"))
@@ -161,13 +214,7 @@ pub fn discover() -> Vec<Runtime> {
                     continue;
                 }
                 for lib in &libraries {
-                    let manifest = lib.join(format!("appmanifest_{id}.acf"));
-                    if let Some(container) = values(&manifest, "installdir")
-                        .into_iter()
-                        .filter(|s| Path::new(s).file_name() == Some(s.as_ref()))
-                        .map(|s| lib.join("common").join(s).join("_v2-entry-point"))
-                        .find(|p| p.is_file())
-                    {
+                    if let Some(container) = steam_tool_file(lib, &id, "_v2-entry-point") {
                         runtimes.push(Runtime::Proton {
                             launcher: launcher.clone(),
                             container,
@@ -393,6 +440,45 @@ impl crate::prerequisite::PrerequisiteExecutor for ApplicationRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scout_discovery_uses_the_installed_tool_manifest_and_runtime_query() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        let steamapps = data.join("Steam/steamapps");
+        let external = root.path().join("External Library");
+        let lib = external.join("steamapps");
+        let runtime = lib.join("common/Scout Fixture/steam-runtime");
+        fs::create_dir_all(&steamapps).unwrap();
+        fs::create_dir_all(&runtime).unwrap();
+        fs::write(
+            steamapps.join("libraryfolders.vdf"),
+            format!(r#""path" "{}""#, external.display()),
+        )
+        .unwrap();
+        fs::write(
+            lib.join("appmanifest_1070560.acf"),
+            r#""installdir" "Scout Fixture""#,
+        )
+        .unwrap();
+        let script = runtime.join("run.sh");
+        fs::write(&script, "#!/bin/sh\ntest \"$1\" = --print-steam-runtime-library-paths || exit 2\nprintf '%s\\n' \"$HOME/runtime libraries\"\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+        let (_, libraries) = steam_libraries(root.path(), &data).unwrap();
+        let tool = libraries
+            .iter()
+            .find_map(|l| steam_tool_file(l, "1070560", "steam-runtime/run.sh"))
+            .unwrap();
+        assert_eq!(tool, script);
+        assert_eq!(
+            scout_library_path(&tool, root.path()).unwrap(),
+            root.path().join("runtime libraries").into_os_string()
+        );
+        assert!(steam_native_library_path("windows/x86_64").is_none());
+        fs::write(&script, "#!/bin/sh\necho relative-path\n").unwrap();
+        assert!(scout_library_path(&tool, root.path()).is_none());
+    }
 
     #[test]
     #[ignore = "requires installed host Wine and a graphical session"]

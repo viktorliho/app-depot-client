@@ -2,7 +2,7 @@ export type CatalogApp = {
   id: string;
   name: string;
   stale: boolean;
-  publicShortcut: boolean;
+  shortcutEligible: boolean;
   hidden?:boolean;
   downloaded: boolean;
   installations: { id: string; state: string }[];
@@ -121,7 +121,7 @@ export async function reconcile(
   };
   const issues: string[] = [];
   for (const row of rows) {
-    if (row.stale || row.publicShortcut !== true) continue;
+    if (row.stale || row.shortcutEligible !== true) continue;
     try {
       guard();
       if (visibility) await applyVisibility(bridge, steam, visibility, account, profile, row, guard, wait);

@@ -98,17 +98,18 @@ class ConnectionTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as root:
             plugin.plugin = Path(root)
             plugin.ledger = Path(root) / "bindings.json"
+            plugin.lock = asyncio.Lock()
             (plugin.plugin / "package.json").write_text(json.dumps({
                 "name": "app-depot-decky", "version": "0.1.0-beta.6",
             }))
 
             async def rust(*args):
                 self.assertEqual(args, ("decky", "status"))
-                return {"version": "0.1.3"}
+                return {"version": "0.1.3", "profiles": []}
 
             plugin._rust = rust
             self.assertEqual(await plugin.request("status"), {
-                "ok": True, "value": {"version": "0.1.0-beta.6", "coreVersion": "0.1.3", "privacyPending": 0},
+                "ok": True, "value": {"version": "0.1.0-beta.6", "coreVersion": "0.1.3", "profiles": [], "privacyPending": 0},
             })
             for operation in ("check_update", "verify_update", "update_progress"):
                 self.assertEqual(await plugin.request(operation), {"ok": False, "code": "internal"})
@@ -124,7 +125,7 @@ class ShortcutTests(unittest.IsolatedAsyncioTestCase):
         self.plugin.plugin = self.root / "plugin"
         self.plugin.data = self.root / "private"
         self.plugin.data.mkdir()
-        self.plugin._public_name_matches = AsyncMock(return_value=True)
+        self.plugin._shortcut_name_matches = AsyncMock(return_value=True)
         self.plugin.lock = asyncio.Lock()
         self.plugin.ledger = self.plugin.data / "bindings.json"
         self.config = self.plugin._config(ACCOUNT)
@@ -163,6 +164,39 @@ class ShortcutTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(other["action"], "create")
         self.assertNotEqual(other["target"], plan["target"])
 
+    async def test_catalog_login_logout_reconnect_and_access_loss(self):
+        plugin = self.plugin
+        rows = [{"id": APP, "shortcutEligible": True, "stale": False}]
+        plugin._rust = AsyncMock(return_value=rows)
+        await plugin.catalog(PROFILE, True)
+        plan = await plugin.shortcut(ACCOUNT, PROFILE, APP, "Private game")
+        self.write(self.foreign, self.owned(plan, "Private game"))
+        await plugin.shortcut(ACCOUNT, PROFILE, APP, "Private game")
+        self.assertEqual(await plugin.binding(ACCOUNT, PROFILE, APP), ID)
+        await plugin.logout(PROFILE)
+        self.assertTrue(next(iter(plugin._load().values()))["privacyPending"])
+        plugin._rust.side_effect = main.RpcFailure("authentication_required")
+        with self.assertRaises(main.RpcFailure):
+            await plugin.catalog(PROFILE, True)
+        plugin._rust.side_effect = None
+        await plugin.catalog(PROFILE, True)
+        self.assertNotIn("privacyPending", next(iter(plugin._load().values())))
+        self.assertEqual(await plugin.binding(ACCOUNT, PROFILE, APP), ID)
+        plugin._rust.return_value = []
+        await plugin.catalog(PROFILE, True)
+        self.assertTrue(next(iter(plugin._load().values()))["privacyPending"])
+        plugin.pair_result = {"state": "idle"}
+        reset = await plugin.reset(ACCOUNT)
+        self.assertEqual([row["appid"] for row in reset["shortcuts"]], [ID])
+        self.assertFalse(plugin._load())
+        self.write(self.foreign)
+        plugin._rust.return_value = [{"id": OTHER, "shortcutEligible": True, "stale": False}]
+        await plugin.catalog(OTHER, True)
+        other = await plugin.shortcut(ACCOUNT, OTHER, OTHER, "New server game")
+        self.assertEqual(other["action"], "create")
+        self.assertNotEqual(plan["target"], other["target"])
+        self.assertEqual(main.read_shortcuts(self.path)[0]["appname"], "Foreign")
+
     async def test_private_binding_cleanup_waits_for_live_and_disk_ownership(self):
         plan = await self.plugin.shortcut(ACCOUNT, PROFILE, APP, "Same")
         self.write(self.foreign, self.owned(plan))
@@ -184,7 +218,7 @@ class ShortcutTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(image.exists())
         self.assertTrue(next(iter(self.plugin._load().values()))["anonymized"])
         self.assertEqual(await self.plugin.binding(ACCOUNT, PROFILE, APP), ID)
-        self.plugin._public_name_matches.return_value=False
+        self.plugin._shortcut_name_matches.return_value=False
         with self.assertRaises(main.RpcFailure):
             await self.plugin.shortcut(ACCOUNT,OTHER,APP,"Alice private")
 

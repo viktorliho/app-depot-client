@@ -377,8 +377,18 @@ class Plugin:
         return await self._rust("decky", "discover")
 
     async def status(self):
-        result = await self._rust("decky", "status")
-        result["privacyPending"] = sum(bool(binding.get("privacyPending")) for binding in self._load().values())
+        async with self.lock:
+            result = await self._rust("decky", "status")
+            ledger = self._load()
+            active = {p["id"] for p in result["profiles"]}
+            changed = False
+            for key, binding in ledger.items():
+                if key.split("/")[1] not in active and not (binding.get("anonymized") or binding.get("privacyPending")):
+                    binding["privacyPending"] = True
+                    changed = True
+            if changed:
+                self._save(ledger)
+            result["privacyPending"] = sum(bool(b.get("privacyPending")) for b in ledger.values())
         result["coreVersion"] = result["version"]
         result["version"] = self.package_version()
         return result
@@ -395,7 +405,7 @@ class Plugin:
     async def configure(self, origin, token, allow_http=False):
         origin = (await self.test(origin, token, allow_http))["origin"]
         async with self.lock:
-            profiles = (await self.status())["profiles"]
+            profiles = (await self._rust("decky", "status"))["profiles"]
             profile = next((p for p in profiles if p["origin"].rstrip("/") == origin.rstrip("/")), None)
             if profile is None:
                 profile = await self._rust("--json", "profile", "add", "App Depot Server", origin,
@@ -403,13 +413,14 @@ class Plugin:
             ident = identity(profile["id"])
             if token:
                 await self._rust("profile", "token-set", ident, "--token-stdin", token=token)
+                self._invalidate_bindings(ident)
             elif profile.get("authenticated"):
                 raise RpcFailure("saved_credentials")
             return ident
 
     async def _login_profile(self, origin, allow_http):
         self._origin(origin)
-        profiles = (await self.status())["profiles"]
+        profiles = (await self._rust("decky", "status"))["profiles"]
         profile = next((p for p in profiles if p["origin"].rstrip("/") == origin.rstrip("/")), None)
         if profile is None:
             profile = await self._rust("--json", "profile", "add", "App Depot Server", origin, allow_http=allow_http)
@@ -424,6 +435,8 @@ class Plugin:
             async def run():
                 try:
                     result = await self._rust("decky", "pair", profile)
+                    async with self.lock:
+                        self._invalidate_bindings(profile)
                     self.pair_result = {"state": "authorized", "profile": profile, "username": result["username"]}
                 except RpcFailure as error:
                     self.pair_result = {"state": error.code}
@@ -448,10 +461,19 @@ class Plugin:
     async def password_login(self, origin, allow_http, username, password):
         profile = await self._login_profile(origin, allow_http)
         result = await self._rust("decky", "password-login", profile, token=json.dumps({"username": username, "password": password}))
+        async with self.lock:
+            self._invalidate_bindings(profile)
         return {"profile": profile, "username": result["username"]}
 
     async def logout(self, profile):
-        return await self._rust("decky", "logout", identity(profile))
+        async with self.lock:
+            self._invalidate_bindings(profile)
+            return await self._rust("decky", "logout", identity(profile))
+
+    def _invalidate_bindings(self, profile):
+        ledger = self._load()
+        self._set_eligibility(ledger, profile, set())
+        self._save(ledger)
 
     async def preference(self, profile, user, app, favorite, hidden):
         if type(favorite) is not bool or type(hidden) is not bool:
@@ -471,23 +493,33 @@ class Plugin:
     async def private_play(self, profile, user, app):
         return await self._rust("decky", "private-play", identity(profile), identity(user), identity(app))
 
+    @staticmethod
+    def _set_eligibility(ledger, profile, eligible):
+        for key, binding in ledger.items():
+            _, bound_profile, app = key.split("/")
+            if profile != bound_profile:
+                continue
+            if app in eligible:
+                binding.pop("privacyPending", None)
+                binding.pop("anonymized", None)
+            elif not binding.get("anonymized"):
+                binding["privacyPending"] = True
+
     async def catalog(self, profile, refresh):
-        rows = await self._rust("decky", "sync" if refresh else "catalog", identity(profile))
-        if refresh:
-            public = {row["id"] for row in rows if row.get("publicShortcut") and not row["stale"]}
-            async with self.lock:
-                ledger = self._load()
-                for key, binding in ledger.items():
-                    _, bound_profile, app = key.split("/")
-                    if profile != bound_profile:
-                        continue
-                    if app not in public and not binding.get("anonymized"):
-                        binding["privacyPending"] = True
-                    if app in public:
-                        binding.pop("privacyPending", None)
-                        binding.pop("anonymized", None)
-                self._save(ledger)
-        return rows
+        if not refresh:
+            return await self._rust("decky", "catalog", identity(profile))
+        async with self.lock:
+            try:
+                rows = await self._rust("decky", "sync", identity(profile))
+            except RpcFailure as error:
+                if error.code in {"authentication_required", "catalog_forbidden", "invalid_token", "identity_changed", "secret_service_unavailable", "unsupported_protocol"}:
+                    self._invalidate_bindings(profile)
+                raise
+            eligible = {row["id"] for row in rows if row.get("shortcutEligible") and not row["stale"]}
+            ledger = self._load()
+            self._set_eligibility(ledger, profile, eligible)
+            self._save(ledger)
+            return rows
 
     async def reset(self, account):
         async with self.lock:
@@ -694,7 +726,7 @@ class Plugin:
             field: value for field, value in expected.items() if values[field] != value
         }}
 
-    async def _public_name_matches(self, profile, app, name):
+    async def _shortcut_name_matches(self, profile, app, name):
         return await self._rust("decky", "shortcut-name", identity(profile), identity(app)) == name
 
     async def shortcut(self, account, profile, app, name, observation=None):
@@ -702,7 +734,7 @@ class Plugin:
             raise ValueError("Invalid shortcut display name")
         async with self.lock:
             ledger, key, binding = self._binding(account, profile, app)
-            if not await self._public_name_matches(profile, app, name):
+            if not await self._shortcut_name_matches(profile, app, name):
                 raise RpcFailure("shortcut_access_unavailable")
             if binding is not None:
                 if binding.get("privacyPending") or binding.get("anonymized"):

@@ -51,6 +51,7 @@ const messages: Record<string, string> = {
   shortcut_identity: 'Steam returned an unexpected shortcut ID.',
   shortcut_storage: 'Steam account storage is unavailable.',
   shortcut_launcher: 'The shortcut launcher path could not be verified.',
+  identity_changed: 'The Server or account identity changed. Review the connection and sign in again.',
   internal: 'App Depot could not complete this operation. Check the plugin diagnostics.',
 };
 
@@ -138,15 +139,24 @@ function diagnostic(error: unknown) {
 }
 let lastOperations = 'Steam synchronization pending';
 let work: Promise<void> | undefined;
+let waitingForSteam = false;
 const installed = new Map<string, boolean>();
 const artworkRetry = new Set<string>();
 const wait = () => new Promise<void>(resolve => setTimeout(resolve, 650));
 const refresh = (profile: string): Promise<void> => {
   if (work) return work.catch(() => {}).then(() => refresh(profile));
   work = (async () => {
-    const rows = await catalog(profile, true);
+    let rows: CatalogApp[];
+    try {
+      rows = await catalog(profile, true);
+    } catch (error) {
+      const id = account();
+      await cleanPrivateBindings(id, await gridStates(id));
+      throw error;
+    }
+    waitingForSteam = !bridgeReady() || !environment.App?.m_CurrentUser?.strSteamID;
+    if (waitingForSteam) throw new Error('Steam shortcut interface unavailable');
     const id = account();
-    if (account() !== id) throw new Error('Steam account changed during catalog refresh');
     const artIssues: string[] = [];
     const problems = await reconcile(rpc, steam(), account, profile, rows, wait, (app, issues) => {
       const key = `${id}/${profile}/${app}`;
@@ -158,7 +168,7 @@ const refresh = (profile: string): Promise<void> => {
     problems.push(...await cleanPrivateBindings(id, await gridStates(id)));
     reportBackground('artwork', artIssues.length ? `${artIssues.length} artwork issue(s) · ${artIssues[0]}` : '');
     reportBackground('sync', problems.length ? `${problems.length} Steam reconciliation issue(s) · ${problems[0]}` : '');
-    lastOperations = problems.length ? 'Synchronization finished with issues. See Diagnostics.' : `${rows.filter(row => !row.stale && row.publicShortcut).length} Steam shortcuts reconciled`;
+    lastOperations = problems.length ? 'Synchronization finished with issues. See Diagnostics.' : `${rows.filter(row => !row.stale && row.shortcutEligible).length} Steam shortcuts reconciled`;
     for (const row of rows) installed.set(`${id}/${profile}/${row.id}`, row.downloaded);
   })().finally(() => { work = undefined; });
   return work;
@@ -168,15 +178,16 @@ async function observeInstallations() {
   if (work) return;
   work = (async () => {
     const id = account();
+    const profiles = (await statusRpc()).profiles;
     const states = await gridStates(id);
-    const issues: string[] = [];
-    for (const profile of (await statusRpc()).profiles) {
+    const issues = await cleanPrivateBindings(id, states);
+    for (const profile of profiles) {
       const rows = await catalog(profile.id, false);
       const bindings = states.filter(item => item.profile === profile.id);
       const pendingForProfile = bindings.filter(item => item.pending);
       for (const { app } of pendingForProfile) {
         const row = rows.find(item => item.id === app);
-        if (!row?.publicShortcut || row.stale || row.downloaded || row?.installations.some(item => ['Preparing', 'Removing'].includes(item.state))) continue;
+        if (!row?.shortcutEligible || row.stale || row.downloaded || row?.installations.some(item => ['Preparing', 'Removing'].includes(item.state))) continue;
         const problems = await artwork(rpc, steam(), account, profile.id,
           { id: app, name: row?.name ?? 'App Depot', downloaded: false }, id, gridRoles);
         if (problems.length) issues.push(...problems);
@@ -193,7 +204,7 @@ async function observeInstallations() {
         const modeChanged = installed.has(key)
           ? installed.get(key) !== row.downloaded
           : bindings.find(item => item.app === row.id)?.modes.some(mode => mode !== row.downloaded);
-        if (!row.publicShortcut || row.stale || (!modeChanged && !artworkRetry.has(key))) continue;
+        if (!row.shortcutEligible || row.stale || (!modeChanged && !artworkRetry.has(key))) continue;
         const problems = await artwork(rpc, steam(), account, profile.id, row, id);
         if (problems.length) issues.push(...problems);
         else {
@@ -202,7 +213,7 @@ async function observeInstallations() {
         }
       }
     }
-    issues.push(...await cleanPrivateBindings(id, states));
+
     reportBackground('artwork', issues.length ? `${issues.length} artwork update issue(s) · ${issues[0]}` : '');
   })().catch(error => {
     reportBackground('artwork', diagnostic(error));
@@ -524,7 +535,7 @@ function AppDepot({fullscreen = false, initialSection = 'Overview'}: {fullscreen
           <PanelSectionRow key={label}><ButtonItem disabled={busy} onClick={()=>operation(async()=>{
             await preference(app.profile,app.user,app.id,favorite,hidden);
             setPrivateRows(rows=>rows.map(v=>v.profile===app.profile && v.user===app.user && v.id===app.id?{...v,favorite,hidden}:v));
-            if (hidden !== app.hidden && !app.private) await refresh(app.profile);
+            if (hidden !== app.hidden) await refresh(app.profile);
           })}>{label}</ButtonItem></PanelSectionRow>)}
       </React.Fragment>)}
     </PanelSection>
@@ -627,18 +638,26 @@ export default definePlugin(() => {
   routerHook.addRoute(route, () => <AppDepot fullscreen />, {exact:true});
   routerHook.addRoute(route + '/cloud', () => <AppDepot fullscreen initialSection="Cloud Saves" />, {exact:true});
   let stopped = false;
-  let initialized = false;
+  let nextCatalogRefresh = 0;
+  let starting = false;
   const start = async () => {
+    if (starting) return;
+    starting = true;
     try {
-      account();
-      if (!bridgeReady()) throw new Error('Steam bridge is not ready. Synchronize from App Depot.');
+      waitingForSteam = !bridgeReady() || !environment.App?.m_CurrentUser?.strSteamID;
+      if (waitingForSteam) return;
+      const failures: string[] = [];
       for (const profile of (await statusRpc()).profiles) {
         if (stopped) return;
-        await refresh(profile.id);
+        try { await refresh(profile.id); } catch (error) { failures.push(diagnostic(error)); }
       }
-      initialized = true;
+      if (failures.length) reportBackground('sync', failures.join(', '));
+      nextCatalogRefresh = Date.now() + 600_000;
     } catch (error) {
       reportBackground('sync', diagnostic(error));
+      nextCatalogRefresh = Date.now() + 600_000;
+    } finally {
+      starting = false;
     }
   };
   const launchIssue = rpcMethod<[], string | null>('launch_issue');
@@ -655,8 +674,9 @@ export default definePlugin(() => {
   }, 4000);
   const initial = setTimeout(() => { void start(); }, 1800);
   const timer = setInterval(() => {
-    if (initialized) void observeInstallations();
-    else if (!work) void start();
+    if (work || starting) return;
+    if (waitingForSteam || Date.now() >= nextCatalogRefresh) void start();
+    else void observeInstallations();
   }, 30_000);
   return {
     name: 'App Depot', titleView: <div>App Depot</div>,

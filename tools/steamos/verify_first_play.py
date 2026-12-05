@@ -229,7 +229,7 @@ def verify_decky(args, root, origin, token, app, server, opener, server_origin):
         finally:
             await backend._unload()
 
-    # Permanent Steam shortcuts are supported only for public applications.
+    # Exercise the same installed shortcut with Public and authenticated Private visibility.
     set_with_etag(opener, server_origin, token, f"/apps/{app}", {"visibility": "Public"})
     profile = asyncio.run(configure_backend())
     state = root / "launcher-state"
@@ -269,9 +269,12 @@ def verify_decky(args, root, origin, token, app, server, opener, server_origin):
 
     asyncio.run(check_after_reload())
     set_with_etag(opener, server_origin, token, f"/apps/{app}", {"visibility": "Private"})
-    # A privacy change takes effect online even before the next catalog sync.
-    assert subprocess.run(command, env=env, capture_output=True).returncode != 0
-    assert json.loads(subprocess.run([args.client,"decky","shortcut-name",profile,app],env=env,check=True,capture_output=True).stdout) is None
+    private_rows = json.loads(subprocess.run([args.client, "decky", "sync", profile], env=env,
+                                              check=True, capture_output=True).stdout)
+    assert any(row["id"] == app and row["shortcutEligible"] for row in private_rows)
+    # Published private content remains accessible to this signed-in account.
+    assert "m30 fixture executed" in subprocess.run(command, env=env, capture_output=True, text=True, check=True).stdout
+    assert json.loads(subprocess.run([args.client,"decky","shortcut-name",profile,app],env=env,check=True,capture_output=True).stdout) == "M3.0 Renamed Native"
     me = request(opener, server_origin, "GET", "/me", headers={"Authorization": f"Bearer {token}"})
     private_command = [args.client, "decky", "private-play", profile, me["userId"], app]
     private_run = subprocess.run(private_command, env=env, check=True, capture_output=True, text=True, timeout=20)

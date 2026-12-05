@@ -618,11 +618,19 @@ impl LaunchCandidate {
     }
     /// Explicit Play only. Returns a child handle; caller owns waiting/reaping.
     pub fn spawn(&self) -> Result<Child, LibraryError> {
+        self.spawn_with_library_path(None)
+    }
+
+    pub(crate) fn spawn_with_library_path(
+        &self,
+        library_path: Option<&std::ffi::OsStr>,
+    ) -> Result<Child, LibraryError> {
         if self.status != "Ready" {
             return Err(invalid("launch candidate is not ready"));
         }
         #[cfg(not(target_os = "linux"))]
         {
+            let _ = library_path;
             Err(invalid(
                 "NativePortableV1 execution is available only on Linux",
             ))
@@ -660,6 +668,9 @@ impl LaunchCandidate {
             // /proc/self/fd binds exec to the validated opened inode. The descriptor closes on exec.
             let mut command = Command::new(format!("/proc/self/fd/{}", executable.as_raw_fd()));
             command.args(&self.arguments);
+            if let Some(path) = library_path {
+                command.env("LD_LIBRARY_PATH", path);
+            }
             for (key, _) in std::env::vars_os() {
                 if sensitive_env_name(&key) {
                     command.env_remove(key);

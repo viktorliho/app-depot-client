@@ -880,10 +880,33 @@ impl Library {
         entry: &str,
         revision: &str,
     ) -> Result<std::process::Child, LibraryError> {
+        self.play_declared_with_library_path(profile, release, association, entry, revision, |_| {
+            None
+        })
+    }
+
+    /// A trusted host frontend may supply a native dynamic-library search path for this child.
+    #[cfg(target_os = "linux")]
+    pub fn play_declared_with_library_path(
+        &self,
+        profile: &ServerProfileId,
+        release: &str,
+        association: &str,
+        entry: &str,
+        revision: &str,
+        library_path: impl FnOnce(&str) -> Option<std::ffi::OsString>,
+    ) -> Result<std::process::Child, LibraryError> {
         let _lock = self.lifecycle_lock()?;
         self.reject_incomplete_cloud_apply(profile, release)?;
         if self.release_installation(profile, release)?.is_some() {
-            return self.play_manifest(profile, release, association, entry, revision);
+            return self.play_manifest(
+                profile,
+                release,
+                association,
+                entry,
+                revision,
+                library_path,
+            );
         }
         let candidate = self
             .launch_candidates(profile, release)?
