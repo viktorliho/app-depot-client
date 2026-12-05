@@ -101,6 +101,10 @@ Check the chosen interface with `avahi-browse -rt _appdepot._tcp` from a second 
 
 ## First Play in Gaming Mode
 
+First Play can use the last synchronized catalog. While the Store is publishing builds, a compatible but less preferred architecture may be the only choice. On Steam Deck, UT99 initially offered only `linux/x86`. Once the Store published `linux/x86_64`, synchronizing the catalog made it the preferred build and it installed and launched successfully. Manual build selection is unavailable when only one compatible build is visible. Some native 32-bit Linux applications require additional runtime libraries on Steam Deck.
+
+Private applications are available through the authenticated catalog. Automatic Steam Library shortcut integration requires a Public, Published application.
+
 For Windows First Play, select an installed Wine or Proton runtime in fullscreen Settings. Open the existing shortcut and review the runtime, transfer size and prerequisite list in the handheld wrapper. Navigate with the D-pad or left stick, confirm with A and use B to go back or cancel. LB and RB scroll long reviews. Arrow keys, Enter, Escape, Page Up and Page Down provide keyboard equivalents. Native applications use the same review and progress window. The wrapper shows Core transfer observations, measured network speed and an ETA when enough data is available. File preparation reports the current entry. Resume reuses durable checkpoints. A pending installation asks for retry consent. Core binds the application to its own prefix, runs declared installers and launches the active generation. The native shortcut remains the Steam Input target.
 
 ## Shortcut setup and launcher diagnostics
