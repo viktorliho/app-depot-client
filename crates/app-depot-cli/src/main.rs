@@ -49,7 +49,7 @@ fn usage() -> &'static str {
      launch: --profile ID launch list RELEASE_ID | launch play RELEASE_ID ASSOCIATION_ID ENTRY_POINT_ID\n\
      prototype: --profile ID first-play APP_ID RELEASE_ID ASSOCIATION_ID ENTRY_POINT_ID\n\
      runtime: --profile ID runtime list | runtime prepare ASSOCIATION_ID | runtime inspect INSTALLATION_ID | runtime verify INSTALLATION_ID | runtime preview INSTALLATION_ID | runtime preview-complete INSTALLATION_ID | runtime remove INSTALLATION_ID --confirm | runtime remove-complete INSTALLATION_ID --confirm | runtime remove-artifact ASSOCIATION_ID --confirm | runtime remove-app APP_ID --confirm | runtime remove-app-complete APP_ID --confirm | runtime repair INSTALLATION_ID --confirm | runtime repair-source ASSOCIATION_ID --confirm\n\
-     library: library info | library usage | library gc --confirm | library migration-preview DESTINATION_ROOT | library migrate DESTINATION_ROOT --confirm (source selected by --library-data/--library-content)\n\
+     library: library reset [--confirm] | library info | library usage | library gc --confirm | library migration-preview DESTINATION_ROOT | library migrate DESTINATION_ROOT --confirm (source selected by --library-data/--library-content)\n\
      optional APP_DEPOT_TOKEN overrides stored token for this process; --library-data/--library-content select local roots"
 }
 
@@ -1160,6 +1160,38 @@ fn run_library(options: &Options) -> Result<(), CliError> {
         options.positional.get(1).map(String::as_str),
         options.positional.len(),
     ) {
+        (Some("reset"), 2) => {
+            if !options.confirm {
+                if !io::stdin().is_terminal() {
+                    return Err(ApiError::Config(
+                        "reset requires --confirm for noninteractive use".into(),
+                    )
+                    .into());
+                }
+                eprintln!(
+                    "{}\nReset App Depot? [y/N]",
+                    app_depot_core::factory_reset::CONFIRMATION
+                );
+                let mut answer = String::new();
+                io::stdin()
+                    .read_line(&mut answer)
+                    .map_err(LibraryError::Io)?;
+                if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+                    return Err(ApiError::Config("Reset cancelled".into()).into());
+                }
+            }
+            app_depot_core::factory_reset::reset(
+                &selected_library_paths(options)?,
+                &mut NativeSecrets,
+            )?;
+            if options.json {
+                print_json(&true)?;
+            } else {
+                println!(
+                    "Local App Depot library reset. External game files and shortcuts may remain."
+                );
+            }
+        }
         (Some("info"), 2) => {
             let library = open_library(options)?;
             println!(

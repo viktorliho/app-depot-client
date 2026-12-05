@@ -2582,6 +2582,7 @@ impl Desktop {
                 ui.add_space(12.0);
                 ui.label(RichText::new(format!("Current location: {}",self.snapshot.library_data.display())).size(14.0).color(design::palette(ui).muted));
                 ui.add_space(10.0);
+                if ui.button("Reset App Depot…").clicked(){self.confirmation=Some(Confirmation::Reset);}
                 if ui.button("Refresh storage usage").clicked(){self.send(Command::StorageUsage);}
                 if let Some(usage)=&self.storage_usage {
                     ui.label(RichText::new("Logical storage by purpose").strong());
@@ -2722,6 +2723,7 @@ impl Desktop {
             return;
         }
         let text = match kind {
+            Confirmation::Reset => app_depot_core::factory_reset::CONFIRMATION,
             Confirmation::Archive => {
                 "Archive this server? Its token will be removed; cached catalog and verified downloads remain."
             }
@@ -2770,7 +2772,7 @@ impl Desktop {
         };
         egui::Modal::new(egui::Id::unique("confirm-action")).show(ctx, |ui| {
             ui.set_width(500.0);
-            let title=match kind {Confirmation::Exit=>"Close App Depot?",Confirmation::RepairSource|Confirmation::RepairInstallation=>"Repair local content?",Confirmation::Archive=>"Archive server?",Confirmation::Move=>"Change server origin?",Confirmation::RemoveToken=>"Remove credential?",_=>"Remove local content?"};
+            let title=match kind {Confirmation::Reset=>"Reset App Depot?",Confirmation::Exit=>"Close App Depot?",Confirmation::RepairSource|Confirmation::RepairInstallation=>"Repair local content?",Confirmation::Archive=>"Archive server?",Confirmation::Move=>"Change server origin?",Confirmation::RemoveToken=>"Remove credential?",_=>"Remove local content?"};
             ui.label(RichText::new(title).size(24.0).strong());
             ui.add_space(8.0);
             let selected = match kind {
@@ -2822,12 +2824,19 @@ impl Desktop {
                 if ui.button("Keep current state").clicked() {
                     self.confirmation = None;
                 }
-                let action=match kind {Confirmation::Exit=>"Close App Depot",Confirmation::RepairSource|Confirmation::RepairInstallation=>"Repair",Confirmation::Archive=>"Archive",Confirmation::Move=>"Change origin",Confirmation::RemoveToken=>"Remove credential",_=>"Remove locally"};
+                let action=match kind {Confirmation::Reset=>"Reset and restart",Confirmation::Exit=>"Close App Depot",Confirmation::RepairSource|Confirmation::RepairInstallation=>"Repair",Confirmation::Archive=>"Archive",Confirmation::Move=>"Change origin",Confirmation::RemoveToken=>"Remove credential",_=>"Remove locally"};
                 let p=design::palette(ui);
                 let button=if matches!(kind,Confirmation::RemoveInstallation|Confirmation::RemoveArtifact|Confirmation::RemoveApp|Confirmation::RemoveToken|Confirmation::Archive){egui::Button::new(RichText::new(action).color(Color32::WHITE).strong()).fill(p.error)}else{design::primary(action,p)};
                 if ui.add(button).clicked() {
-                    if let Some(id) = self.active.clone() {
+                    if kind == Confirmation::Reset {
+                        let executable=std::env::var_os("APPIMAGE").map(std::path::PathBuf::from).map(Ok).unwrap_or_else(std::env::current_exe);
+                        match executable.and_then(|p|std::process::Command::new(p).arg("--confirmed-local-reset").spawn()) {
+                            Ok(_)=>{self.exit_allowed=true;ctx.send_viewport_cmd(egui::ViewportCommand::Close);}
+                            Err(e)=>self.notice(format!("Cannot restart for reset: {e}"),true),
+                        }
+                    } else if let Some(id) = self.active.clone() {
                         match kind {
+                            Confirmation::Reset => unreachable!(),
                             Confirmation::Archive => self.send(Command::ArchiveProfile(id)),
                             Confirmation::Move => {
                                 self.send(Command::MoveProfile {

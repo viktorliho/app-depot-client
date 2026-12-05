@@ -36,6 +36,7 @@ enum Screen {
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Confirmation {
+    Reset,
     Archive,
     Move,
     RemoveToken,
@@ -674,6 +675,28 @@ fn main() -> eframe::Result {
             std::process::exit(2)
         }
     };
+    let reset_result = if env::args_os()
+        .nth(1)
+        .is_some_and(|v| v == "--confirmed-local-reset")
+    {
+        // The previous Desktop is closing. Its process owns the worker threads and library locks.
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        Some(loop {
+            let result = app_depot_core::factory_reset::reset(
+                &paths,
+                &mut app_depot_core::secrets::NativeSecrets,
+            );
+            if matches!(&result, Err(app_depot_core::library::LibraryError::Invalid(e)) if e=="library is in use by another operation")
+                && std::time::Instant::now() < until
+            {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                continue;
+            }
+            break result;
+        })
+    } else {
+        None
+    };
     let options = eframe::NativeOptions {
         #[cfg(windows)]
         renderer: eframe::Renderer::Wgpu,
@@ -705,9 +728,17 @@ fn main() -> eframe::Result {
         "App Depot",
         options,
         Box::new(move |cc| {
-            let desktop = Desktop::new(&cc.egui_ctx, paths);
-            #[cfg(target_os = "linux")]
-            let mut desktop = desktop;
+            let mut desktop = Desktop::new(&cc.egui_ctx, paths);
+            if let Some(result) = reset_result {
+                desktop.screen = Screen::Settings;
+                match result {
+                    Ok(()) => desktop.notice(
+                        "Local reset complete. Connect a server to get started.".into(),
+                        false,
+                    ),
+                    Err(e) => desktop.notice(format!("Local reset failed: {e}"), true),
+                }
+            }
             #[cfg(target_os = "linux")]
             if let Some(marker) = &update_ack
                 && let (Some(image), Some(parent)) = (env::var_os("APPIMAGE"), marker.parent())

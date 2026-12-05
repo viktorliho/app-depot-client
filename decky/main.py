@@ -227,6 +227,8 @@ class Plugin:
                                or args[:3] == ("--json", "profile", "add")):
             raise ValueError("HTTP consent only applies to Server setup")
         match args:
+            case ("--json", "library", "reset", "--confirm"):
+                pass
             case ("decky", "status" | "discover" | "installed" | "resume-installs"):
                 pass
             case ("decky", "uninstall", profile, app, revision):
@@ -307,7 +309,7 @@ class Plugin:
                 return None
             response = child.communicate(image if args == ("decky", "mute-grid") else token.encode())
             # Core observes the Server challenge lifetime and the advertised poll interval.
-            output, error = await response if args[:2] in (("decky", "pair"), ("decky", "resume-installs")) else await asyncio.wait_for(response, 180)
+            output, error = await response if args[:2] in (("decky", "pair"), ("decky", "resume-installs"), ("--json", "library")) else await asyncio.wait_for(response, 180)
             if child.returncode:
                 try:
                     code = json.loads(error)["code"]
@@ -325,7 +327,7 @@ class Plugin:
 
     async def request(self, method, *args):
         operations = {
-            "check_updates": self.check_updates, "set_runtime": self.set_runtime, "status": self.status, "discover": self.discover, "test": self.test,
+            "reset": self.reset, "check_updates": self.check_updates, "set_runtime": self.set_runtime, "status": self.status, "discover": self.discover, "test": self.test,
             "pair_start": self.pair_start, "pair_status": self.pair_status, "pair_cancel": self.pair_cancel,
             "password_login": self.password_login, "logout": self.logout,
             "cloud_panel": self.cloud_panel, "preference": self.preference, "private_library": self.private_library, "private_play": self.private_play,
@@ -486,6 +488,44 @@ class Plugin:
                         binding.pop("anonymized", None)
                 self._save(ledger)
         return rows
+
+    async def reset(self, account):
+        async with self.lock:
+            await self.pair_cancel()
+            recovery = getattr(self, "queue_recovery", None)
+            if recovery and not recovery.done():
+                recovery.cancel()
+                await asyncio.gather(recovery, return_exceptions=True)
+            try:
+                await self._rust("--json", "library", "reset", "--confirm")
+            except RpcFailure as error:
+                raise RpcFailure("reset_failed") from error
+            self.pair_result = {"state": "idle"}
+            # Launcher aliases are symlinks to the installed plugin. Unlink only
+            # known aliases; never follow them into the plugin installation.
+            candidates = []
+            warning = False
+            try:
+                for key, binding in self._load().items():
+                    owner, profile, app = key.split("/")
+                    if owner == account and binding.get("confirmed"):
+                        try:
+                            row = self._owned(account, binding)
+                            if row and row["appid"] & 0x80000000:
+                                candidates.append({"appid": row["appid"], "exe": binding["target"], "options": binding["options"]})
+                            else:
+                                warning = True
+                        except (RpcFailure, ValueError, OSError):
+                            warning = True
+                    else:
+                        warning = True
+                    alias = self.data / "launchers" / identity(profile) / identity(app) / "play"
+                    if alias.parent.resolve() == alias.parent and alias.is_symlink() and alias.readlink() == self.plugin / "bin/app-depot":
+                        alias.unlink()
+                self.ledger.unlink(missing_ok=True)
+            except (OSError, ValueError):
+                warning = True
+            return {"shortcuts": candidates, "warning": warning}
 
     async def launch_issue(self):
         base = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")

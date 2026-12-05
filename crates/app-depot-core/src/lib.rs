@@ -4,6 +4,7 @@
 
 pub mod api;
 pub mod discovery;
+pub mod factory_reset;
 pub mod install_queue;
 pub mod installation;
 pub mod launch;

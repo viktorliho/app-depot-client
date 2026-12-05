@@ -257,7 +257,7 @@ pub(crate) fn ensure_directory(path: &Path) -> Result<(), LibraryError> {
     }
 }
 
-fn is_redirect(metadata: &fs::Metadata) -> bool {
+pub(crate) fn is_redirect(metadata: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;

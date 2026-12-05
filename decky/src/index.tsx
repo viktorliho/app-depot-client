@@ -39,6 +39,7 @@ const messages: Record<string, string> = {
   secret_service_unavailable: 'Secret Service is unavailable or the saved credential is missing. Unlock the user keyring and try again.',
   saved_credentials: 'This Server already has a saved token. Synchronize its existing profile to keep that configuration.',
   discovery_unavailable: 'LAN discovery is unavailable. Enter the Server address manually.',
+  reset_failed: 'Local reset failed. Close games and other App Depot operations, check storage and credential access, then retry.',
   uninstall_busy: 'Close the game and pause or cancel active downloads before uninstalling.',
   uninstall_incomplete: 'Uninstall could not finish safely. Reopen Installed to retry recovery.',
   uninstall_stale: 'Local content changed. Refresh Installed and confirm the current selection.',
@@ -89,6 +90,7 @@ const privatePlay = rpcMethod<[string,string,string], void>('private_play');
 const catalog = rpcMethod<[string, boolean], CatalogApp[]>('catalog');
 type LocalApp = { id: string; name: string; profile: string; profileName: string; origin: string;
   revision: string; states: string[]; runtimeBytes: number; downloadBytes: number; blocked: boolean };
+const resetClient = rpcMethod<[string], {shortcuts:{appid:number; exe:string; options:string}[]; warning:boolean}>("reset");
 const localApps = rpcMethod<[], LocalApp[]>('installed');
 const uninstall = rpcMethod<[string, string, string], { removed: boolean; cleanupComplete: boolean }>('uninstall');
 const gridStates = rpcMethod<[string], { profile: string; app: string; modes: boolean[]; pending: boolean; privacyPending: boolean }[]>('grid_states');
@@ -557,6 +559,26 @@ function AppDepot({fullscreen = false, initialSection = 'Overview'}: {fullscreen
       {!rows.some(row => status?.profiles.some(p => p.id === row.profile && p.userId)) && <PanelSectionRow>No signed-in installations</PanelSectionRow>}
     </PanelSection>,
     Settings: <PanelSection title="Settings">
+      <PanelSectionRow><ButtonItem disabled={busy} onClick={()=>{
+        const modal=showModal(<ConfirmModal strTitle="Reset App Depot?" strDescription="Close games first. This permanently removes local installations, downloads, managed dependencies and prefixes, servers, accounts and settings. External game data may remain. Server data and remote cloud saves will not be deleted."
+          bDestructiveWarning strOKButtonText="Reset App Depot" strCancelButtonText="Cancel"
+          onCancel={()=>modal.Close()} onOK={()=>{modal.Close();void operation(async()=>{
+            let owner='';
+            try { owner=account(); } catch { /* Steam may be offline. */ }
+            const result=await resetClient(owner);
+            const apps=steam();
+            for (const item of result.shortcuts) {
+              try {
+                const observed=await details(apps,item.appid);
+                if (!apps.RemoveShortcut || account()!==owner || observed.exe.replace(/^"|"$/g,'')!==item.exe || observed.launchoptions!==item.options) { result.warning=true; continue; }
+                apps.RemoveShortcut(item.appid);
+              } catch { result.warning=true; }
+            }
+            for (const key of Object.keys(localStorage)) if (key.startsWith('app-depot:hidden/')) localStorage.removeItem(key);
+            setRows([]);setPrivateRows([]);setStatus(undefined);choose();setUsername('');setPair({state:'idle'});
+            setVerified({});setSection('Servers');setMessage(result.warning?'Local reset complete. Some Steam shortcuts may remain.':'Local reset complete. Connect a server to get started.');
+          });}}/>);
+      }}>Reset App Depot…</ButtonItem></PanelSectionRow>
       {Boolean(status?.runtimes.length) && <DropdownItem label="Default Windows runtime" selectedOption={status?.windowsRuntime}
         strDefaultLabel="Select runtime" disabled={busy} rgOptions={status!.runtimes.map(path => {
           const [executable, parent, distribution] = path.split('/').reverse();

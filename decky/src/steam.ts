@@ -24,6 +24,7 @@ type Details = { unAppID: number; strDisplayName: string; strShortcutExe: string
 type Art = { appid: number; png?: string; path?: string };
 type SteamMethods = {
   RegisterForAppDetails?(id: number, callback: (details: Details) => void): { unregister(): void };
+  RemoveShortcut?(id: number): void;
   AddShortcut?(name: string, target: string, args: string, commandLine: string): Promise<number>;
   SetShortcutExe?(id: number, exe: string): Promise<unknown>;
   SetShortcutStartDir?(id: number, cwd: string): Promise<unknown>;

@@ -88,7 +88,9 @@ pub(super) fn put(token: &str) -> Result<String, SecretError> {
 }
 pub(super) fn delete(id: &str) -> Result<(), SecretError> {
     let dir = directory()?;
-    fs::remove_file(entry(&dir, id)?)
-        .and_then(|_| dir.sync_all())
-        .map_err(|_| SecretError::Unavailable)
+    match fs::remove_file(entry(&dir, id)?) {
+        Ok(()) => dir.sync_all().map_err(|_| SecretError::Unavailable),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(SecretError::Missing),
+        Err(_) => Err(SecretError::Unavailable),
+    }
 }
